@@ -1,6 +1,7 @@
 """Benign loopback HTTP with bounded synthetic responses only."""
 
 import hashlib
+import io
 import json
 import threading
 import time
@@ -9,7 +10,7 @@ import pytest
 
 from logicmus_eval.models.hosted import HOSTED_RESULT
 from logicmus_eval.models.llm import LLMToZ3Response
-from logicmus_eval.runner import transport
+from logicmus_eval.runner import hosted_http_worker, transport
 from logicmus_eval.runner.openrouter import strict_schema
 from logicmus_eval.runner.transport import request_hosted
 from tests.hosted_fixtures import fake_http, request_for
@@ -421,3 +422,64 @@ def test_total_deadline_interrupts_blocked_input_pipe(monkeypatch):
             if child.poll() is None:
                 child.kill()
             child.wait(timeout=1)
+
+
+@pytest.mark.parametrize(
+    "interruption",
+    [
+        {"interrupted_headers": True, "eof": True},
+        {"interrupted_trailer": True, "chunked": True},
+    ],
+)
+def test_partial_framing_never_gets_complete_response_hash(interruption):
+    with fake_http(raw=b"{}", **interruption) as (url, received):
+        result = request_hosted(**request_for(url), api_key=None)
+    assert len(received) == 1
+    assert result.kind == "transport_unknown"
+    assert result.reason == "incomplete"
+    assert result.incomplete is True
+    assert result.response_sha256 is None
+    assert result.charging == "unknown"
+
+
+def test_selected_http_response_reader_does_not_read_ahead():
+
+    factory = getattr(hosted_http_worker, "ExactReader", None)
+    assert factory is not None
+    raw = io.BytesIO(b"H: v\r\nBODY")
+    with factory(raw) as reader:
+        assert reader.readline(6) == b"H: v\r\n"
+        assert raw.tell() == 6
+        assert reader.read1(2) == b"BO"
+        assert raw.tell() == 8
+        assert reader.read(1) == b"D"
+        assert raw.tell() == 9
+
+
+def test_incomplete_progress_record_stays_unknown_after_worker_completion(monkeypatch):
+    # A benign typed checkpoint, not a full response, is all the supervisor observed.
+    monkeypatch.setattr(
+        transport.WireResult,
+        "model_validate_json",
+        classmethod(lambda _cls, _data: transport.WireResult(status=200)),
+    )
+    with fake_http() as (url, received):
+        result = request_hosted(**request_for(url), api_key=None)
+    assert len(received) == 1
+    assert result.kind == "transport_unknown"
+    assert result.reason == "incomplete"
+    assert result.cleanup == "reaped"
+    assert result.response_sha256 is None
+    assert result.charging == "unknown"
+
+
+@pytest.mark.parametrize(
+    "name,value", [("allow_fallbacks", 0), ("require_parameters", 1)]
+)
+def test_routing_flags_require_json_booleans_before_post(name, value):
+    with fake_http() as (url, received):
+        request = request_for(url)
+        request["body"]["provider"][name] = value
+        with pytest.raises(ValueError, match="routing"):
+            request_hosted(**request, api_key=None)
+        assert not received

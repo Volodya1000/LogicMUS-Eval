@@ -201,8 +201,11 @@ def validate_request(  # pylint: disable=too-many-boolean-expressions
     if not isinstance(model, str):
         raise ValueError("Single exact model required")  # noqa: TRY004
     validate_profile(model, profile, generation)
+    provider = object_field(body.get("provider"))
     if (
-        body.get("provider")
+        provider.get("allow_fallbacks") is not False
+        or provider.get("require_parameters") is not True
+        or provider
         != {
             "only": [profile.endpoint_slug],
             "allow_fallbacks": False,
@@ -362,8 +365,9 @@ def request_hosted(  # pylint: disable=too-many-arguments,too-many-locals,too-ma
     if reason is not None:
         wire.reason = reason
         wire.incomplete = True
-    elif wire.status is None and wire.reason is None:
-        wire.reason = "io_error"
+    elif wire.reason is None and (wire.status is None or wire.incomplete):
+        wire.reason = "incomplete" if wire.status is not None else "io_error"
+        wire.incomplete = True
     envelope: dict[str, JsonValue] = {}
     if not wire.incomplete:
         try:

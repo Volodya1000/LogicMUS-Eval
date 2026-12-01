@@ -99,6 +99,8 @@ def fake_http(  # pylint: disable=too-many-arguments,too-many-locals
     huge_status=False,
     trailer=False,
     location=False,
+    interrupted_headers=False,
+    interrupted_trailer=False,
 ):
     received = RecordedRequests()
     if raw is None:
@@ -146,6 +148,10 @@ def fake_http(  # pylint: disable=too-many-arguments,too-many-locals
                             declared_length if declared_length is not None else len(raw)
                         ),
                     )
+                if interrupted_headers:
+                    self.wfile.write(b"".join(self._headers_buffer))  # pylint: disable=protected-access
+                    self.wfile.flush()
+                    return
                 received.response_header_bytes.append(
                     sum(map(len, self._headers_buffer)) + 2
                 )  # pylint: disable=protected-access
@@ -163,7 +169,7 @@ def fake_http(  # pylint: disable=too-many-arguments,too-many-locals
                     self.wfile.write(
                         b"0\r\n"
                         + (b"X-Trailer: " + b"x" * 1024 + b"\r\n" if trailer else b"")
-                        + b"\r\n"
+                        + (b"" if interrupted_trailer else b"\r\n")
                     )
             except (BrokenPipeError, ConnectionResetError):
                 pass

@@ -164,3 +164,16 @@ message/help does not advise retry. The existing local explicit retry policy is
 unchanged. These revisions use only synthetic placeholders and numeric loopback
 fixtures; they add no model API access, funded run, generated-code execution,
 scientific artifacts or stages S/B/C/D/E.
+
+The subsequent independent review additionally required two strict properties.
+Inner content masking now parses numbers as JSON numbers, preserving their types;
+exact decimal text conversion remains confined to external usage accounting.
+The HTTP response replaces CPython's untouched default buffer before reading,
+using an unbuffered socket file and a reader whose every raw read is bounded by
+its caller. Header lines are read without read-ahead. Status, headers, chunk size
+lines and trailers must have their CRLF terminators; premature EOF stays
+`incomplete`/unknown without a full response hash. Benign numeric placeholders,
+ordinary interrupted framing and exact reader-position tests cover these fixes.
+A completed worker with only an incomplete progress checkpoint is also normalized
+as unknown: process completion cannot supply the missing response-completeness
+evidence. This property is checked using an inert typed checkpoint fixture.

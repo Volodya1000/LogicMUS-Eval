@@ -1,10 +1,13 @@
 """Synthetic contracts only; no external API and no generated-code execution."""
 
+import json
+
 import pytest
 from pydantic import ValidationError
 
 from logicmus_eval.errors import ExtractorError
 from logicmus_eval.models.evaluation import ExtractionMetadata
+from logicmus_eval.models.hosted import HttpLimits
 from logicmus_eval.models.llm import DirectReasoningResponse, LLMToZ3Response
 from logicmus_eval.response_processing import parse_response
 from logicmus_eval.runner import openrouter
@@ -128,3 +131,20 @@ def test_capability_snapshot_has_finite_string_bounds(field):
     profile["capabilities_sha256"] = openrouter.sha(caps)
     with pytest.raises(ValueError):
         RunConfig.model_validate(payload)
+
+
+def test_structured_masking_preserves_json_number_types():
+    raw = {
+        "choices": [
+            {
+                "message": {
+                    "content": '{"measurement":1.25,"authorization":"PLACEHOLDER"}'
+                }
+            }
+        ]
+    }
+    cleaned = openrouter.sanitize_response(raw, None, HttpLimits())
+    content = json.loads(cleaned["choices"][0]["message"]["content"])
+    assert isinstance(content["measurement"], float)
+    assert content["measurement"] == 1.25
+    assert content["authorization"] == "[REDACTED]"

@@ -1,6 +1,7 @@
 """Trusted, one-attempt urllib worker. Never evaluates returned model code."""
 
 import http.client
+import io
 import os
 import sys
 from collections.abc import Callable
@@ -8,7 +9,13 @@ from pathlib import Path
 from socket import socket
 from typing import IO, BinaryIO, Protocol, cast
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import (
+    HTTPHandler,
+    HTTPRedirectHandler,
+    ProxyHandler,
+    Request,
+    build_opener,
+)
 
 from logicmus_eval.models.hosted import (
     ALLOWED_RESPONSE_HEADERS,
@@ -23,6 +30,85 @@ from logicmus_eval.runner.openrouter import (
     sanitize,
     sanitize_response,
 )
+
+
+class RawReader(Protocol):
+    def read(self, size: int, /) -> bytes | None: ...
+    def close(self) -> None: ...
+
+
+class ExactReader(io.RawIOBase):
+    """No read-ahead: every raw read is bounded by its caller's remaining bytes."""
+
+    def __init__(self, raw: RawReader) -> None:
+        self.raw = raw
+
+    def read1(self, size: int = -1) -> bytes:
+        if size < 0:
+            raise ValueError("Unbounded HTTP read is forbidden")
+        part = self.raw.read(size)
+        if part is None:
+            raise OSError("Socket read did not confirm data or EOF")
+        return part
+
+    def read(self, size: int = -1) -> bytes:
+        if size < 0:
+            raise ValueError("Unbounded HTTP read is forbidden")
+        result = bytearray()
+        while len(result) < size:
+            part = self.read1(size - len(result))
+            if not part:
+                break
+            result.extend(part)
+        return bytes(result)
+
+    def readline(self, size: int | None = -1) -> bytes:
+        if size is None or size < 0:
+            raise ValueError("Unbounded HTTP line read is forbidden")
+        result = bytearray()
+        while len(result) < size:
+            part = self.read1(1)
+            if not part:
+                break
+            result.extend(part)
+            if part == b"\n":
+                break
+        return bytes(result)
+
+    def close(self) -> None:
+        try:
+            self.raw.close()
+        finally:
+            super().close()
+
+
+class ResponseStream(Protocol):
+    fp: ExactReader | None
+
+
+class ExactHTTPResponse(http.client.HTTPResponse):
+    def __init__(
+        self,
+        sock: socket,
+        debuglevel: int = 0,
+        method: str | None = None,
+        url: str | None = None,
+    ) -> None:
+        super().__init__(sock, debuglevel=debuglevel, method=method, url=url)
+        buffered = self.fp
+        # Replace the untouched default BufferedReader before begin() reads anything.
+        cast(ResponseStream, self).fp = ExactReader(sock.makefile("rb", buffering=0))
+        if buffered is not None:
+            buffered.close()
+
+
+class ExactHTTPConnection(http.client.HTTPConnection):
+    response_class = ExactHTTPResponse
+
+
+class ExactHTTPHandler(HTTPHandler):
+    def http_open(self, req: Request) -> http.client.HTTPResponse:
+        return self.do_open(ExactHTTPConnection, req)
 
 
 class HeaderParser(Protocol):
@@ -108,6 +194,8 @@ def main() -> None:  # pylint: disable=too-many-locals,too-many-statements,too-m
         header_count += len(line)
         if header_count > limits.header_bytes:
             raise HeaderLimit
+        if not line.endswith(b"\r\n"):
+            raise http.client.IncompleteRead(b"")
         return line
 
     def bounded_headers(stream: BinaryIO) -> list[bytes]:
@@ -115,7 +203,7 @@ def main() -> None:  # pylint: disable=too-many-locals,too-many-statements,too-m
         while True:
             line = header_line(stream)
             lines.append(line)
-            if line in (b"\r\n", b"\n", b""):
+            if line == b"\r\n":
                 return lines
 
     def status_line(response: http.client.HTTPResponse) -> tuple[str, int, str]:
@@ -186,9 +274,9 @@ def main() -> None:  # pylint: disable=too-many-locals,too-many-statements,too-m
     save()
     try:
         try:
-            response = build_opener(ProxyHandler({}), NoRedirect()).open(
-                request, timeout=limits.connect_timeout_seconds
-            )
+            response = build_opener(
+                ProxyHandler({}), NoRedirect(), ExactHTTPHandler()
+            ).open(request, timeout=limits.connect_timeout_seconds)
         except HTTPError as error:
             response = error
         with response:
@@ -232,6 +320,8 @@ def main() -> None:  # pylint: disable=too-many-locals,too-many-statements,too-m
                     else:
                         result.incomplete = False
                     break
+    except http.client.IncompleteRead:
+        result.reason = "incomplete"
     except HeaderLimit:
         result.reason = "headers_too_large"
     except TimeoutError:

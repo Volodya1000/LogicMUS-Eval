@@ -180,9 +180,7 @@ def sanitize_response(
             message["content"] = CONTENT_STRUCTURE_LIMIT
             continue
         try:
-            structured = bounded_json(
-                content, limits.json_depth, limits.json_nodes, decimal_text=True
-            )
+            structured = bounded_json(content, limits.json_depth, limits.json_nodes)
         except ValueError:
             message["content"] = CONTENT_OPAQUE
             continue
