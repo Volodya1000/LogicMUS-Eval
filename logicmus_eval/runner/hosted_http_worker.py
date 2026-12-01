@@ -1,0 +1,220 @@
+"""Trusted, one-attempt urllib worker. Never evaluates returned model code."""
+
+import http.client
+import os
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from socket import socket
+from typing import IO, BinaryIO, Protocol, cast
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from logicmus_eval.models.hosted import (
+    ALLOWED_RESPONSE_HEADERS,
+    WORKER_INPUT_BYTES,
+    WireResult,
+    WorkerInput,
+)
+from logicmus_eval.runner.openrouter import (
+    bounded_json,
+    fixture_url,
+    json_text,
+    sanitize,
+)
+
+
+class HeaderParser(Protocol):
+    _read_headers: Callable[[BinaryIO], list[bytes]]
+
+
+class ResponseParser(Protocol):
+    _read_status: Callable[[http.client.HTTPResponse], tuple[str, int, str]]
+    _read_next_chunk_size: Callable[[http.client.HTTPResponse], int]
+    _read_and_discard_trailer: Callable[[http.client.HTTPResponse], None]
+
+
+class SocketReader(Protocol):
+    _sock: socket
+
+
+class BufferedSocket(Protocol):
+    raw: SocketReader
+
+
+class HeaderLimit(Exception):
+    pass
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self,
+        req: Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: http.client.HTTPMessage,
+        newurl: str,
+    ) -> None:
+        return None
+
+
+def main() -> None:  # pylint: disable=too-many-locals,too-many-statements,too-many-branches
+    incoming = WorkerInput.model_validate_json(
+        sys.stdin.buffer.read(WORKER_INPUT_BYTES + 1)
+    )
+    fixture_url(incoming.url)
+    limits = incoming.limits
+    target = Path(sys.argv[1])
+    result = WireResult()
+    raw = bytearray()
+
+    def save() -> None:
+        marker = "[REDACTED unparseable or incomplete provider body]"
+        text = marker
+        if not result.incomplete:
+            text = bytes(raw).decode("utf-8", errors="replace")
+            try:
+                value = bounded_json(
+                    text, limits.json_depth, limits.json_nodes, decimal_text=True
+                )
+                cleaned = sanitize(value, incoming.api_key)
+                if cleaned != value:
+                    text = json_text(cleaned)
+            except (ValueError, RecursionError):
+                text = marker
+        cap = (
+            limits.success_bytes
+            if result.status is not None and 200 <= result.status < 300
+            else limits.error_bytes
+        )
+        encoded = text.encode("utf-8")
+        if len(encoded) > cap and not result.incomplete:
+            result.reason = "response_too_large"
+            result.incomplete = True
+            encoded = marker.encode()
+        result.prefix = encoded[:cap].decode("utf-8", errors="ignore")
+        temporary = target.with_suffix(".tmp")
+        temporary.write_text(result.model_dump_json(), encoding="utf-8")
+        os.replace(temporary, target)
+
+    header_count = 0
+
+    def header_line(stream: BinaryIO) -> bytes:
+        nonlocal header_count
+        line = stream.readline(min(65537, limits.header_bytes - header_count + 1))
+        header_count += len(line)
+        if header_count > limits.header_bytes:
+            raise HeaderLimit
+        return line
+
+    def bounded_headers(stream: BinaryIO) -> list[bytes]:
+        lines = []
+        while True:
+            line = header_line(stream)
+            lines.append(line)
+            if line in (b"\r\n", b"\n", b""):
+                return lines
+
+    def status_line(response: http.client.HTTPResponse) -> tuple[str, int, str]:
+        assert response.fp is not None
+        line = header_line(response.fp).decode("iso-8859-1")
+        try:
+            version, status, reason = (line.rstrip("\r\n") + " ").split(" ", 2)
+            code = int(status)
+            if not version.startswith("HTTP/") or not 100 <= code <= 999:
+                raise ValueError("Invalid status")
+        except ValueError as error:
+            raise http.client.BadStatusLine(line) from error
+        return version, code, reason.strip()
+
+    def chunk_size(response: http.client.HTTPResponse) -> int:
+        assert response.fp is not None
+        line = header_line(response.fp).split(b";", 1)[0]
+        size = int(line, 16)
+        if size < 0:
+            raise ValueError("Invalid chunk size")
+        return size
+
+    def trailer(response: http.client.HTTPResponse) -> None:
+        assert response.fp is not None
+        bounded_headers(response.fp)
+
+    # Private CPython 3.13 parser hooks are confined to this disposable process.
+    # Count status/interim headers/chunk metadata/trailers in one shared byte cap.
+    cast(HeaderParser, cast(object, http.client))._read_headers = bounded_headers  # pylint: disable=protected-access
+    parser = cast(ResponseParser, cast(object, http.client.HTTPResponse))
+    parser._read_status = status_line  # pylint: disable=protected-access
+    parser._read_next_chunk_size = chunk_size  # pylint: disable=protected-access
+    parser._read_and_discard_trailer = trailer  # pylint: disable=protected-access
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Accept-Encoding": "identity",
+    }
+    if incoming.api_key:
+        headers["Authorization"] = "Bearer " + incoming.api_key
+    request = Request(
+        incoming.url, data=incoming.sent_body.encode(), headers=headers, method="POST"
+    )
+    save()
+    try:
+        try:
+            response = build_opener(ProxyHandler({}), NoRedirect()).open(
+                request, timeout=limits.connect_timeout_seconds
+            )
+        except HTTPError as error:
+            response = error
+        with response:
+            result.status = response.code
+            result.headers = {
+                name: str(sanitize(value, incoming.api_key))
+                for name in ALLOWED_RESPONSE_HEADERS
+                if (value := response.headers.get(name)) is not None
+            }
+            encoding = response.headers.get("Content-Encoding", "identity").lower()
+            if encoding != "identity":
+                result.reason = "unsupported_compression"
+                return
+            # Connect timeout includes headers/upload. Parent supervises *all* I/O.
+            actual = cast(
+                http.client.HTTPResponse,
+                response.fp if isinstance(response, HTTPError) else response,
+            )
+            stream = actual.fp if actual is not None else None
+            if stream is not None:
+                connection = cast(BufferedSocket, stream).raw._sock  # pylint: disable=protected-access
+                connection.settimeout(limits.read_timeout_seconds)
+            cap = (
+                limits.success_bytes
+                if 200 <= response.code < 300
+                else limits.error_bytes
+            )
+            while True:
+                part = response.read1(min(limits.chunk_bytes, cap - len(raw) + 1))
+                result.observed_bytes += len(part)
+                room = max(0, cap - len(raw))
+                raw.extend(part[:room])
+                if result.observed_bytes > cap:
+                    result.reason = "response_too_large"
+                    break
+                save()
+                if not part:
+                    length = response.headers.get("Content-Length")
+                    if length is not None and int(length) != result.observed_bytes:
+                        result.reason = "incomplete"
+                    else:
+                        result.incomplete = False
+                    break
+    except HeaderLimit:
+        result.reason = "headers_too_large"
+    except TimeoutError:
+        result.reason = "deadline_exceeded"
+    except (OSError, URLError, ValueError, http.client.HTTPException):
+        result.reason = "io_error"
+    finally:
+        save()
+
+
+if __name__ == "__main__":
+    main()

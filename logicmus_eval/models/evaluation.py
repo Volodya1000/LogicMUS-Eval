@@ -10,6 +10,7 @@ from logicmus_eval.enums import (
     EvaluationErrorType,
     EvaluationStatus,
 )
+from logicmus_eval.models.hosted import HostedObservation
 
 REPORT_SCHEMA_VERSION: int = 3
 METRIC_DEFINITIONS_VERSION: str = "3"
@@ -19,6 +20,9 @@ SeriesKind = Literal["noise_sweep", "k_sweep", "topology_panel"]
 
 
 class ExtractionMetadata(BaseModel):
+    hosted: HostedObservation | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # Legacy alias for request time; never reinterpret old measurements as E2E.
     latency_seconds: float | None = None
     llm_latency_seconds: float | None = None

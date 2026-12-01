@@ -1,5 +1,6 @@
 """Validated saved-run contracts, independent of inference and current sources."""
 
+import hashlib
 from typing import Annotated, Literal, Self
 
 from pydantic import (
@@ -13,12 +14,21 @@ from pydantic import (
 
 from logicmus_eval.infrastructure_smoke import InfrastructureSelection
 from logicmus_eval.models.evaluation import EvaluationCaseReport
+from logicmus_eval.models.hosted import (
+    HostedBackend,
+    HostedGeneration,
+    HostedHttpError,
+    HostedProfile,
+    HostedSuccess,
+    HostedUnknown,
+)
 from logicmus_eval.runner.config import (
     GenerationConfig,
     ModelProfile,
     RunConfig,
     StrictModel,
 )
+from logicmus_eval.runner.openrouter import json_text
 
 Strategy = Literal["direct", "z3"]
 
@@ -119,6 +129,7 @@ class RequestMessage(SavedModel):
 class ResponseSchema(SavedModel):
     name: str
     schema_definition: dict[str, JsonValue] = Field(alias="schema")
+    strict: Literal[True] | None = None
 
 
 class ResponseFormat(SavedModel):
@@ -133,6 +144,15 @@ class RequestBody(GenerationConfig):
     stream: Literal[False]
 
 
+class HostedRequestBody(HostedGeneration):
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    model: str
+    messages: list[RequestMessage]
+    response_format: ResponseFormat
+    stream: Literal[False]
+    provider: dict[str, JsonValue]
+
+
 class RequestTransport(SavedModel):
     automatic_retries: Literal[0]
     follow_redirects: Literal[False]
@@ -141,9 +161,24 @@ class RequestTransport(SavedModel):
 
 class SavedRequest(SavedModel):
     url: str
-    body: RequestBody
+    body: RequestBody | HostedRequestBody
     timeout: float
     transport: RequestTransport
+    hosted: HostedBackend | None = None
+    hosted_profile: HostedProfile | None = None
+
+    @model_validator(mode="after")
+    def backend_contract(self) -> Self:
+        if self.hosted is None:
+            if self.hosted_profile is not None or isinstance(
+                self.body, HostedRequestBody
+            ):
+                raise ValueError("Hosted request without backend")
+        elif self.hosted_profile is None or not isinstance(
+            self.body, HostedRequestBody
+        ):
+            raise ValueError("Hosted request without profile/body")
+        return self
 
 
 class ObservedProfile(ModelProfile):
@@ -199,9 +234,39 @@ class StartedEvent(Event):
     request: SavedRequest
     request_sha256: str
     invocation_origin: Literal["http-adapter", "injected-completion"] | None = None
+    event_version: Literal["hosted-event-v1"] | None = None
+    sent_body: str | None = None
+    sent_body_sha256: str | None = None
+
+    @model_validator(mode="after")
+    def intent_bytes(self) -> Self:
+        if self.request.hosted is not None:
+            if (
+                self.attempt,
+                self.cycle_attempt,
+                self.backoff_before_seconds,
+                self.invocation_origin,
+            ) != (1, 1, 0.0, "http-adapter"):
+                raise ValueError("Hosted intent policy differs")
+            body = self.request.saved_json()["body"]
+            if (
+                self.event_version != "hosted-event-v1"
+                or self.sent_body != json_text(body)
+                or self.sent_body_sha256
+                != hashlib.sha256(self.sent_body.encode()).hexdigest()
+            ):
+                raise ValueError("Hosted intent bytes/version differ")
+        elif any(
+            value is not None
+            for value in (self.event_version, self.sent_body, self.sent_body_sha256)
+        ):
+            raise ValueError("Hosted intent fields on local request")
+        return self
 
 
 class ResponseEvent(Event):
+    event_version: Literal["hosted-event-v1"] | None = None
+    hosted_result: HostedSuccess | None = None
     kind: Literal["response"]
     attempt: int
     response: dict[str, JsonValue]
@@ -210,12 +275,22 @@ class ResponseEvent(Event):
 
 
 class RequestErrorEvent(Event):
+    event_version: Literal["hosted-event-v1"] | None = None
+    hosted_result: HostedHttpError | None = None
     kind: Literal["request_error"]
     attempt: int
     error_type: str
     error_response: dict[str, JsonValue] | None
     elapsed_seconds: float
     error: str
+
+
+class HostedUnknownEvent(Event):
+    kind: Literal["hosted_unknown"]
+    event_version: Literal["hosted-event-v1"]
+    attempt: int
+    hosted_result: HostedUnknown
+    elapsed_seconds: float
 
 
 class RetryEvent(Event):
@@ -231,7 +306,7 @@ class FinalizedEvent(Event):
     outcome: EvaluationCaseReport
 
 
-AttemptResult = ResponseEvent | RequestErrorEvent | RetryEvent
+AttemptResult = ResponseEvent | RequestErrorEvent | RetryEvent | HostedUnknownEvent
 JournalEvent = Annotated[
     StartedEvent | AttemptResult | FinalizedEvent, Field(discriminator="kind")
 ]

@@ -9,6 +9,7 @@ from logicmus_eval.evaluation.strategies import (
 from logicmus_eval.models.llm import DirectReasoningResponse, LLMToZ3Response
 from logicmus_eval.models.test_case import LogicTestCase
 from logicmus_eval.runner.config import ModelConfig, RunConfig
+from logicmus_eval.runner.openrouter import strict_schema, validate_schema
 
 
 def build_request(
@@ -20,7 +21,7 @@ def build_request(
         else Z3TranslationEvaluationStrategy()
     )
     schema = DirectReasoningResponse if strategy == "direct" else LLMToZ3Response
-    return {
+    request: dict[str, Any] = {
         "url": config.endpoint.rstrip("/") + "/chat/completions",
         "body": {
             "model": model.model_id,
@@ -42,3 +43,19 @@ def build_request(
             "environment_proxies": False,
         },
     }
+    if config.hosted is not None:
+        profile = model.hosted_profile
+        assert profile is not None
+        schema_definition = strict_schema(schema)
+        validate_schema(profile, schema_definition)
+        request["body"]["response_format"]["json_schema"].update(
+            {"schema": schema_definition, "strict": True}
+        )
+        request["body"]["provider"] = {
+            "only": [profile.endpoint_slug],
+            "allow_fallbacks": False,
+            "require_parameters": True,
+        }
+        request["hosted"] = config.hosted.model_dump(mode="json")
+        request["hosted_profile"] = profile.model_dump(mode="json")
+    return request

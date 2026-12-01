@@ -1,0 +1,270 @@
+"""Benign loopback HTTP with bounded synthetic responses only."""
+
+import hashlib
+import json
+import threading
+import time
+
+import pytest
+
+from logicmus_eval.models.hosted import HOSTED_RESULT
+from logicmus_eval.models.llm import LLMToZ3Response
+from logicmus_eval.runner.openrouter import strict_schema
+from logicmus_eval.runner.transport import request_hosted
+from tests.hosted_fixtures import fake_http, request_for
+
+
+@pytest.mark.parametrize("framing", [{}, {"chunked": True}, {"eof": True}])
+def test_exact_bytes_unknown_usage_and_no_redirect_retry(framing):
+    with fake_http(**framing) as (url, received):
+        request = request_for(url)
+        result = request_hosted(**request, api_key="FAKE_ONLY_KEY")
+    assert result.kind == "success"
+    assert received == [result.sent_body.encode()]
+    assert result.sent_body_sha256 == hashlib.sha256(received[0]).hexdigest()
+    assert result.observation.usage.cost is None
+    assert result.charging == "unknown"
+    assert result.observation.observed_endpoint is None
+    assert result.response_sha256 is not None
+    assert "set-cookie" not in result.headers
+    assert result.cleanup == "reaped"
+
+
+@pytest.mark.parametrize("status", [200, 429, 503, 302])
+@pytest.mark.parametrize("chunked", [False, True])
+def test_body_limit_plus_one_is_indeterminate(status, chunked):
+    with fake_http(status=status, raw=b"x" * 65, chunked=chunked) as (url, received):
+        result = request_hosted(
+            **request_for(url, success_bytes=64, error_bytes=64, chunk_bytes=16),
+            api_key=None,
+        )
+    assert len(received) == 1
+    assert result.kind == "transport_unknown"
+    assert result.reason == "response_too_large"
+    assert result.observed_bytes == 65
+    assert len(result.sanitized_prefix) <= 64
+    assert result.incomplete is True
+    assert result.response_sha256 is None
+    assert result.charging == "unknown"
+
+
+@pytest.mark.parametrize("status", [429, 503, 302])
+def test_complete_errors_are_one_attempt(status):
+    with fake_http(status=status, raw=b'{"error":{"code":"fixture"}}') as (
+        url,
+        received,
+    ):
+        result = request_hosted(**request_for(url), api_key=None)
+    assert result.kind == "http_error"
+    assert result.http_status == status
+    assert len(received) == 1
+    assert result.charging == "unknown"
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["headers", "body", "chunked", "partial", "compressed", "header_limit", "cancel"],
+)
+def test_finite_io_and_cleanup(mode):
+    options = {"raw": b"x" * 160}
+    limits = {
+        "http_total_deadline_seconds": 0.5,
+        "cleanup_deadline_seconds": 0.5,
+        "read_timeout_seconds": 2.0,
+    }
+    expected = "deadline_exceeded"
+    cancel = threading.Event()
+    if mode == "headers":
+        options["header_delay"] = 1.0
+    elif mode in {"body", "chunked", "cancel"}:
+        options["delay"] = 0.15
+        options["chunked"] = mode == "chunked"
+    elif mode == "partial":
+        options["declared_length"] = 200
+        expected = "incomplete"
+    elif mode == "compressed":
+        options["encoding"] = "gzip"
+        expected = "unsupported_compression"
+    elif mode == "header_limit":
+        options["huge_header"] = True
+        limits["header_bytes"] = 512
+        expected = "headers_too_large"
+    if mode == "cancel":
+        timer = threading.Timer(0.35, cancel.set)
+        timer.start()
+        expected = "cancelled"
+    with fake_http(**options) as (url, received):
+        start = time.monotonic()
+        result = request_hosted(
+            **request_for(url, **limits), api_key=None, cancel=cancel
+        )
+        elapsed = time.monotonic() - start
+    assert result.kind == "transport_unknown"
+    assert result.reason == expected
+    assert result.cleanup == "reaped"
+    assert elapsed < 1.2
+    assert len(received) == 1
+
+
+def test_redaction_precedes_all_persistence_and_preserves_zero_cost():
+    key = "FAKE_ONLY_KEY"
+    payload = {
+        "model": "test/model-20261201",
+        "provider": key,
+        "id": "gen-fixture",
+        "authorization": key,
+        key: key,
+        "choices": [
+            {
+                "finish_reason": "stop",
+                "native_finish_reason": "stop",
+                "message": {"content": key},
+            }
+        ],
+        "usage": {
+            "cost": 0,
+            "total_tokens": 0,
+            "cost_details": {"upstream_inference_cost": None},
+        },
+    }
+    with fake_http(payload=payload) as (url, _received):
+        result = request_hosted(**request_for(url), api_key=key)
+    assert key not in result.model_dump_json()
+    assert "must-not-persist" not in result.model_dump_json()
+    assert result.observation.usage.cost == "0"
+    assert result.observation.usage.total_tokens == 0
+    assert result.charging == "reported"
+
+
+@pytest.mark.parametrize(
+    "field", ["provider", "stream", "plugins", "temperature", "model"]
+)
+def test_invalid_request_is_rejected_before_http(field):
+    with fake_http() as (url, received):
+        request = request_for(url)
+        request["body"][field] = (
+            {"only": ["fixture"], "allow_fallbacks": True}
+            if field == "provider"
+            else True
+        )
+        with pytest.raises(ValueError):
+            request_hosted(**request, api_key=None)
+    assert not received
+
+
+@pytest.mark.parametrize(
+    "limit,raw",
+    [("json_depth", b'{"a":{"b":{"c":1}}}'), ("json_nodes", b'{"a":[1,2,3,4,5]}')],
+)
+def test_json_structure_limits_are_enforced(limit, raw):
+    with fake_http(raw=raw) as (url, _received):
+        result = request_hosted(**request_for(url, **{limit: 2}), api_key=None)
+    assert result.envelope["body_json_error"] is True
+
+
+def test_request_byte_cap_rejected_before_send():
+    with fake_http() as (url, received):
+        with pytest.raises(ValueError, match="byte cap"):
+            request_hosted(**request_for(url, request_bytes=10), api_key=None)
+        assert not received
+
+
+@pytest.mark.parametrize(
+    "framing", [{"huge_status": True}, {"chunked": True, "trailer": True}]
+)
+def test_status_line_and_chunk_trailers_share_header_cap(framing):
+    with fake_http(raw=b"{}", **framing) as (url, received):
+        result = request_hosted(**request_for(url, header_bytes=512), api_key=None)
+    assert len(received) == 1
+    assert result.kind == "transport_unknown"
+    assert result.reason == "headers_too_large"
+
+
+def test_reported_decimal_cost_preserves_wire_precision():
+    raw = (
+        b'{"model":"test/model-20261201",'
+        b'"usage":{"cost":0.1234567890123456789012345},"choices":[]}'
+    )
+    with fake_http(raw=raw) as (url, _received):
+        result = request_hosted(**request_for(url), api_key=None)
+    assert result.observation.usage.cost == "0.1234567890123456789012345"
+
+
+def test_large_benign_request_crosses_pipe_and_json_ipc_expansion():
+    with fake_http() as (url, received):
+        request = request_for(url, http_total_deadline_seconds=5.0)
+        request["body"]["messages"][0]["content"] = '"' * 3_000_000
+        result = request_hosted(**request, api_key=None)
+    assert result.kind == "success"
+    assert len(received) == 1
+    assert received[0] == result.sent_body.encode()
+    assert len(received[0]) > 5 * 1024 * 1024
+
+
+def test_ambiguous_json_is_not_preserved_as_raw_text():
+    raw = b'{"model":"test/model-20261201","notice":"first","notice":"second","choices":[]}'
+    with fake_http(raw=raw) as (url, _received):
+        result = request_hosted(**request_for(url), api_key="FAKE_ONLY_KEY")
+    assert result.envelope.get("body_json_error") is True
+    assert "first" not in result.sanitized_prefix
+    assert "second" not in result.sanitized_prefix
+
+
+def test_wire_null_cannot_bypass_unsupported_parameter_check():
+    with fake_http() as (url, received):
+        request = request_for(url)
+        request["body"]["temperature"] = None
+        with pytest.raises(ValueError, match="Unsupported|unknown"):
+            request_hosted(**request, api_key=None)
+        assert not received
+
+
+def test_observed_endpoint_and_cost_details_are_exact():
+    raw = (
+        b'{"model":"test/model-20261201","provider_endpoint":"fixture/region",'
+        b'"choices":[],"usage":{"cost":0,"cost_details":'
+        b'{"upstream_inference_cost":0.123456789012345678901}}}'
+    )
+    with fake_http(raw=raw) as (url, _received):
+        result = request_hosted(**request_for(url), api_key=None)
+    assert result.observation.observed_endpoint == "fixture/region"
+    assert (
+        result.observation.usage.cost_details["upstream_inference_cost"]
+        == "0.123456789012345678901"
+    )
+
+
+@pytest.mark.parametrize("status", [200, 429])
+def test_z3_response_records_are_inert_synthetic_fixtures(status):
+    content = json.dumps(
+        {"reasoning": "synthetic fixture", "python_z3_code": "fixture-only"}
+    )
+    payload = {
+        "model": "test/model-20261201",
+        "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+    }
+    with fake_http(status=status, payload=payload) as (url, received):
+        request = request_for(url)
+        request["body"]["response_format"]["json_schema"] = {
+            "name": "LLMToZ3Response",
+            "strict": True,
+            "schema": strict_schema(LLMToZ3Response),
+        }
+        result = request_hosted(**request, api_key=None)
+    assert len(received) == 1
+    assert result.kind == ("success" if status == 200 else "http_error")
+    assert HOSTED_RESULT.validate_json(result.model_dump_json()) == result
+    assert (
+        json.loads(result.envelope["choices"][0]["message"]["content"])[
+            "python_z3_code"
+        ]
+        == "fixture-only"
+    )
+
+
+def test_nonfinite_json_body_is_a_saved_processing_error():
+    with fake_http(raw=b'{"usage":{"cost":NaN},"choices":[]}') as (url, _received):
+        result = request_hosted(**request_for(url), api_key=None)
+    assert result.kind == "success"
+    assert result.envelope["body_json_error"] is True
+    assert result.charging == "unknown"
