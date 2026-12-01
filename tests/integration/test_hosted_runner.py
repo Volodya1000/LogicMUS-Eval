@@ -157,6 +157,8 @@ def test_hosted_z3_is_blocked_before_transport_or_execution(
         ("empty", "empty_response"),
         ("malformed", "json_error"),
         ("model", "model_profile_mismatch"),
+        ("model_object", "model_profile_mismatch"),
+        ("model_list", "model_profile_mismatch"),
         ("provider", "model_profile_mismatch"),
     ],
 )
@@ -191,8 +193,15 @@ def test_hosted_cli_processing_failures_are_replayable(
         choice["message"]["content"] = ""
     elif change == "malformed":
         choice["message"]["content"] = "{"
-    elif change == "model":
-        response["model"] = "test/other"
+    elif change in {"model", "model_object", "model_list"}:
+        response["model"] = {
+            "model": "test/other",
+            "model_object": {},
+            "model_list": [],
+        }[change]
+        if change != "model":
+            response["system_fingerprint"] = []
+            response["model_info"] = {"revision": {}, "context_tokens": True}
     else:
         response["provider"] = "Other Fixture"
     root = tmp_path / "failure"
@@ -202,10 +211,11 @@ def test_hosted_cli_processing_failures_are_replayable(
         result = CliRunner().invoke(
             app, ["experiment-start", "--config", str(path), "--run-dir", str(root)]
         )
-        assert result.exit_code == (1 if change in {"model", "provider"} else 0), (
-            result.output
-        )
+        assert result.exit_code == (
+            1 if change in {"model", "model_object", "model_list", "provider"} else 0
+        ), result.output
         report = json.loads((root / "report.json").read_text())
+        assert report["details"]
         assert all(
             d["error_type"] == (None if change == "refusal" else expected)
             for d in report["details"]
@@ -217,10 +227,24 @@ def test_hosted_cli_processing_failures_are_replayable(
         )
         count = len(received)
         result = CliRunner().invoke(app, ["experiment-resume", "--run-dir", str(root)])
-        assert result.exit_code == (1 if change in {"model", "provider"} else 0), (
-            result.output
-        )
+        assert result.exit_code == (
+            1 if change in {"model", "model_object", "model_list", "provider"} else 0
+        ), result.output
         assert len(received) == count
+        if change in {"model_object", "model_list"}:
+            assert_saved_unknown_model(root, report, response)
+
+
+def assert_saved_unknown_model(root, report, response):
+    assert read_snapshot(root, [root / "report.json"]).states
+    with RunJournal(root, report["runner_provenance"]["manifest_sha256"]) as journal:
+        saved = next(event for event in journal.events if event["kind"] == "response")
+        assert saved["response"]["model"] == response["model"]
+    trace = report["details"][0]["inference"]["model_profile"]["observed"]
+    assert trace["model_id"] is None
+    assert trace["system_fingerprint"] is None
+    assert trace["revision"] is None
+    assert trace["context_tokens"] is None
 
 
 def test_hosted_resume_identity_drift_denied_before_http(series, tmp_path, monkeypatch):

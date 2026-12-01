@@ -302,8 +302,15 @@ def main() -> None:  # pylint: disable=too-many-locals,too-many-statements,too-m
                 for name in ALLOWED_RESPONSE_HEADERS
                 if (value := response.headers.get(name)) is not None
             }
-            encoding = response.headers.get("Content-Encoding", "identity").lower()
-            if encoding != "identity":
+            encodings = response.headers.get_all("Content-Encoding", [])
+            codings = response.headers.get_all("Transfer-Encoding", [])
+            content_supported = not encodings or (
+                len(encodings) == 1 and encodings[0].lower() == "identity"
+            )
+            transfer_supported = not codings or (
+                len(codings) == 1 and codings[0].lower() == "chunked"
+            )
+            if not content_supported or not transfer_supported:
                 result.reason = "unsupported_compression"
                 return
             # Connect timeout includes headers/upload. Parent supervises *all* I/O.

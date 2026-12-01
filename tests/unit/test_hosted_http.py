@@ -529,3 +529,28 @@ def test_returned_informational_status_is_not_a_final_response():
     assert result.incomplete is True
     assert result.response_sha256 is None
     assert result.charging == "unknown"
+
+
+@pytest.mark.parametrize("codings", [["gzip"], ["gzip, chunked"], ["chunked", "gzip"]])
+def test_unsupported_transfer_metadata_is_unknown_before_body_read(codings):
+    with fake_http(raw=b"{}", eof=True, transfer_encoding=codings) as (url, received):
+        result = request_hosted(**request_for(url), api_key=None)
+    assert len(received) == 1
+    assert result.kind == "transport_unknown"
+    assert result.reason == "unsupported_compression"
+    assert result.incomplete is True
+    assert result.observed_bytes == 0
+    assert result.response_sha256 is None
+    assert result.charging == "unknown"
+
+
+def test_all_content_coding_metadata_is_checked_before_body_read():
+    with fake_http(raw=b"{}", encoding=["identity", "gzip"]) as (url, received):
+        result = request_hosted(**request_for(url), api_key=None)
+    assert len(received) == 1
+    assert result.kind == "transport_unknown"
+    assert result.reason == "unsupported_compression"
+    assert result.incomplete is True
+    assert result.observed_bytes == 0
+    assert result.response_sha256 is None
+    assert result.charging == "unknown"

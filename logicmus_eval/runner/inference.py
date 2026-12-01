@@ -93,10 +93,10 @@ def snapshot_response(
     return envelope
 
 
-def observed_profile(raw: dict[str, Any]) -> dict[str, Any]:
+def observed_profile(raw: dict[str, Any], *, hosted: bool = False) -> dict[str, Any]:
     info = raw.get("model_info")
     info = info if isinstance(info, dict) else {}
-    return {
+    profile = {
         "model_id": raw.get("model"),
         "system_fingerprint": raw.get("system_fingerprint"),
         **{
@@ -105,6 +105,16 @@ def observed_profile(raw: dict[str, Any]) -> dict[str, Any]:
             if key != "served_model_id"
         },
     }
+    if hosted:
+        for field, value in profile.items():
+            valid = (
+                isinstance(value, int) and not isinstance(value, bool) and value > 0
+                if field == "context_tokens"
+                else isinstance(value, str)
+            )
+            if not valid:
+                profile[field] = None
+    return profile
 
 
 class JournalExtractor:
@@ -350,7 +360,9 @@ class JournalExtractor:
             "confirmed_settings": None,
             "model_profile": {
                 "user_supplied": self.job.model.expected_profile.model_dump(),
-                "observed": observed_profile(raw or {}),
+                "observed": observed_profile(
+                    raw or {}, hosted=self.config.hosted is not None
+                ),
                 "unverified_profile_fields": list(
                     type(self.job.model.expected_profile).model_fields
                 ),
@@ -365,7 +377,7 @@ class JournalExtractor:
                 metadata=metadata,
             )
         assert raw is not None
-        actual = observed_profile(raw)
+        actual = observed_profile(raw, hosted=self.config.hosted is not None)
         expected_profile = self.job.model.expected_profile.model_dump()
         mismatch = any(
             value is not None and actual.get(key) is not None and actual[key] != value
@@ -382,7 +394,9 @@ class JournalExtractor:
         }
         for event in self.journal.events:
             if event["kind"] == "response" and event["job_id"] in selected_ids:
-                previous = observed_profile(event["response"])
+                previous = observed_profile(
+                    event["response"], hosted=self.config.hosted is not None
+                )
                 mismatch = mismatch or any(
                     value is not None
                     and actual.get(key) is not None
@@ -391,10 +405,14 @@ class JournalExtractor:
                 )
         profile = self.job.model.hosted_profile
         if profile is not None:
+            observed_id = raw.get("model")
             mismatch = mismatch or (
-                raw.get("model") is not None
-                and raw["model"]
-                not in {self.job.model.model_id, profile.canonical_slug}
+                observed_id is not None
+                and (
+                    not isinstance(observed_id, str)
+                    or observed_id
+                    not in {self.job.model.model_id, profile.canonical_slug}
+                )
             )
             expected_provider = profile.capabilities.response_provider
             mismatch = mismatch or (

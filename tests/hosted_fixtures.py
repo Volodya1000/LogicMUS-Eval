@@ -94,6 +94,7 @@ def fake_http(  # pylint: disable=too-many-arguments,too-many-locals
     delay=0.0,
     header_delay=0.0,
     encoding=None,
+    transfer_encoding=None,
     declared_length=None,
     huge_header=False,
     huge_status=False,
@@ -138,7 +139,11 @@ def fake_http(  # pylint: disable=too-many-arguments,too-many-locals
                 if huge_header:
                     self.send_header("X-Large", "x" * 1024)
                 if encoding:
-                    self.send_header("Content-Encoding", encoding)
+                    for coding in [encoding] if isinstance(encoding, str) else encoding:
+                        self.send_header("Content-Encoding", coding)
+                if transfer_encoding is not None:
+                    for coding in transfer_encoding:
+                        self.send_header("Transfer-Encoding", coding)
                 if chunked:
                     self.send_header("Transfer-Encoding", "chunked")
                 elif not eof:

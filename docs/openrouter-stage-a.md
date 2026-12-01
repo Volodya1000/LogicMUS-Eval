@@ -187,3 +187,13 @@ an invalid response. Any informational `1xx` status returned by the selected
 CPython parser is treated as incomplete/unknown, since it does not establish a
 final response; it receives no full response hash. Ordinary synthetic `103`
 headers and masked numeric metadata cover those properties without real API use.
+
+Response transfer coding must be absent or one exact supported `chunked` value.
+Unknown, stacked or repeated values are refused before any body read as unknown
+unsupported compression, without a complete response hash. All content-encoding
+header values are also checked; only absence or a single `identity` is supported. Plain inert JSON with
+ordinary unsupported header metadata checks the boundary; no encoded payload is
+needed. Hosted profile traces retain only correctly typed known fields, with
+unknown values kept in the sanitized raw envelope. A non-string observed model
+becomes a typed profile mismatch, so saved-response replay cannot get stuck on a
+Python type error. Existing local profile handling is unchanged.
