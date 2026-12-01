@@ -166,8 +166,10 @@ fixtures; they add no model API access, funded run, generated-code execution,
 scientific artifacts or stages S/B/C/D/E.
 
 The subsequent independent review additionally required two strict properties.
-Inner content masking now parses numbers as JSON numbers, preserving their types;
-exact decimal text conversion remains confined to external usage accounting.
+Inner and outer masking now preserve JSON number types and the original decimal
+number tokens. A separately bounded token view supplies exact numeric spellings
+only to the serializer; it never converts provider metadata into string values.
+Monetary observations are still extracted separately as exact decimal text.
 The HTTP response replaces CPython's untouched default buffer before reading,
 using an unbuffered socket file and a reader whose every raw read is bounded by
 its caller. Header lines are read without read-ahead. Status, headers, chunk size
@@ -177,3 +179,11 @@ ordinary interrupted framing and exact reader-position tests cover these fixes.
 A completed worker with only an incomplete progress checkpoint is also normalized
 as unknown: process completion cannot supply the missing response-completeness
 evidence. This property is checked using an inert typed checkpoint fixture.
+
+The latest independent review also required strict UTF-8 decoding before JSON
+validation. A controlled decoding-error fixture checks the safe opaque marker
+without supplying malformed model content. No replacement decoding can repair
+an invalid response. Any informational `1xx` status returned by the selected
+CPython parser is treated as incomplete/unknown, since it does not establish a
+final response; it receives no full response hash. Ordinary synthetic `103`
+headers and masked numeric metadata cover those properties without real API use.

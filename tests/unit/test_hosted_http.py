@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from logicmus_eval.models.hosted import HOSTED_RESULT
+from logicmus_eval.models.hosted import HOSTED_RESULT, HttpLimits
 from logicmus_eval.models.llm import LLMToZ3Response
 from logicmus_eval.runner import hosted_http_worker, transport
 from logicmus_eval.runner.openrouter import strict_schema
@@ -483,3 +483,49 @@ def test_routing_flags_require_json_booleans_before_post(name, value):
         with pytest.raises(ValueError, match="routing"):
             request_hosted(**request, api_key=None)
         assert not received
+
+
+def test_controlled_decode_failure_stays_an_opaque_processing_error():
+    class DecodeFailure(bytes):
+        def decode(self, encoding="utf-8", errors="strict"):
+            assert encoding == "utf-8"
+            if errors == "replace":
+                return "{}"
+            raise UnicodeDecodeError(encoding, b"fixture", 0, 1, "controlled fixture")
+
+    assert (
+        hosted_http_worker.sanitized_body(DecodeFailure(b"fixture"), None, HttpLimits())
+        == hosted_http_worker.BODY_OPAQUE
+    )
+
+
+def test_masking_preserves_outer_number_types_and_exact_monetary_tokens():
+    raw = (
+        b'{"provider":1.25,"metadata":{"measurement":2.75},'
+        b'"authorization":"PLACEHOLDER","choices":[],"usage":'
+        b'{"cost":0.1234567890123456789012345,"cost_details":'
+        b'{"upstream_inference_cost":0.123456789012345678901}}}'
+    )
+    with fake_http(raw=raw) as (url, received):
+        result = request_hosted(**request_for(url), api_key=None)
+    assert len(received) == 1
+    assert "PLACEHOLDER" not in result.model_dump_json()
+    assert result.envelope["provider"] == 1.25
+    assert result.envelope["metadata"]["measurement"] == 2.75
+    assert result.observation.observed_provider is None
+    assert result.observation.usage.cost == "0.1234567890123456789012345"
+    assert (
+        result.observation.usage.cost_details["upstream_inference_cost"]
+        == "0.123456789012345678901"
+    )
+
+
+def test_returned_informational_status_is_not_a_final_response():
+    with fake_http(status=103, raw=b"", eof=True) as (url, received):
+        result = request_hosted(**request_for(url), api_key=None)
+    assert len(received) == 1
+    assert result.kind == "transport_unknown"
+    assert result.reason == "incomplete"
+    assert result.incomplete is True
+    assert result.response_sha256 is None
+    assert result.charging == "unknown"

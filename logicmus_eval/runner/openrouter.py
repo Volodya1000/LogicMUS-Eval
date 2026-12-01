@@ -31,6 +31,43 @@ def json_text(value: object) -> str:
     )
 
 
+def json_text_with_numbers(value: JsonValue, tokens: JsonValue) -> str:
+    """Serialize sanitized JSON while retaining the original decimal number tokens."""
+    if isinstance(value, dict):
+        original = object_field(tokens)
+        return (
+            "{"
+            + ",".join(
+                json_text(key) + ":" + json_text_with_numbers(item, original.get(key))
+                for key, item in sorted(value.items())
+            )
+            + "}"
+        )
+    if isinstance(value, list):
+        if not isinstance(tokens, list) or len(value) != len(tokens):
+            raise ValueError("Sanitized JSON array identity differs")
+        return (
+            "["
+            + ",".join(
+                json_text_with_numbers(item, token)
+                for item, token in zip(value, tokens, strict=True)
+            )
+            + "]"
+        )
+    if isinstance(value, float):
+        if (
+            not isinstance(tokens, str)
+            or re.fullmatch(
+                r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", tokens
+            )
+            is None
+            or float(tokens) != value
+        ):
+            raise ValueError("Sanitized JSON number identity differs")
+        return tokens
+    return json_text(value)
+
+
 def sha(value: object) -> str:
     return hashlib.sha256(json_text(value).encode()).hexdigest()
 
@@ -187,7 +224,12 @@ def sanitize_response(
         # Preserve field shape so sanitation cannot heal an invalid schema.
         sanitized = sanitize(structured, credential, mask_fields=True)
         if sanitized != structured:
-            message["content"] = json_text(sanitized)
+            message["content"] = json_text_with_numbers(
+                sanitized,
+                bounded_json(
+                    content, limits.json_depth, limits.json_nodes, decimal_text=True
+                ),
+            )
     return cleaned
 
 

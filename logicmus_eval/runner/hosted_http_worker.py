@@ -20,13 +20,14 @@ from urllib.request import (
 from logicmus_eval.models.hosted import (
     ALLOWED_RESPONSE_HEADERS,
     WORKER_INPUT_BYTES,
+    HttpLimits,
     WireResult,
     WorkerInput,
 )
 from logicmus_eval.runner.openrouter import (
     bounded_json,
     fixture_url,
-    json_text,
+    json_text_with_numbers,
     sanitize,
     sanitize_response,
 )
@@ -147,6 +148,24 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+BODY_OPAQUE = "[REDACTED unparseable or incomplete provider body]"
+
+
+def sanitized_body(raw: bytes, credential: str | None, limits: HttpLimits) -> str:
+    try:
+        text = raw.decode("utf-8")
+        value = bounded_json(text, limits.json_depth, limits.json_nodes)
+        cleaned = sanitize_response(value, credential, limits)
+        if cleaned == value:
+            return text
+        tokens = bounded_json(
+            text, limits.json_depth, limits.json_nodes, decimal_text=True
+        )
+        return json_text_with_numbers(cleaned, tokens)
+    except (ValueError, RecursionError):
+        return BODY_OPAQUE
+
+
 def main() -> None:  # pylint: disable=too-many-locals,too-many-statements,too-many-branches
     incoming = WorkerInput.model_validate_json(
         sys.stdin.buffer.read(WORKER_INPUT_BYTES + 1)
@@ -158,19 +177,12 @@ def main() -> None:  # pylint: disable=too-many-locals,too-many-statements,too-m
     raw = bytearray()
 
     def save() -> None:
-        marker = "[REDACTED unparseable or incomplete provider body]"
-        text = marker
-        if not result.incomplete:
-            text = bytes(raw).decode("utf-8", errors="replace")
-            try:
-                value = bounded_json(
-                    text, limits.json_depth, limits.json_nodes, decimal_text=True
-                )
-                cleaned = sanitize_response(value, incoming.api_key, limits)
-                if cleaned != value:
-                    text = json_text(cleaned)
-            except (ValueError, RecursionError):
-                text = marker
+        marker = BODY_OPAQUE
+        text = (
+            marker
+            if result.incomplete
+            else sanitized_body(bytes(raw), incoming.api_key, limits)
+        )
         cap = (
             limits.success_bytes
             if result.status is not None and 200 <= result.status < 300
@@ -281,6 +293,10 @@ def main() -> None:  # pylint: disable=too-many-locals,too-many-statements,too-m
             response = error
         with response:
             result.status = response.code
+            if 100 <= response.code < 200:
+                # A returned interim response does not confirm any final status/body.
+                result.reason = "incomplete"
+                return
             result.headers = {
                 name: str(sanitize(value, incoming.api_key))
                 for name in ALLOWED_RESPONSE_HEADERS
