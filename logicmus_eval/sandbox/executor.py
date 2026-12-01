@@ -50,6 +50,9 @@ class Z3CodeExecutor:
                 }
                 json.dump(payload, request)
                 request.seek(0)
+                creationflags = 0
+                if sys.platform == "win32":
+                    creationflags = subprocess.CREATE_NO_WINDOW
                 # Explicit finally below provides bounded termination; Popen's
                 # context manager would add an unbounded wait on exceptions.
                 process = subprocess.Popen(  # pylint: disable=consider-using-with
@@ -60,9 +63,7 @@ class Z3CodeExecutor:
                     stderr=subprocess.DEVNULL,
                     text=True,
                     encoding="utf-8",
-                    creationflags=subprocess.CREATE_NO_WINDOW
-                    if sys.platform == "win32"
-                    else 0,
+                    creationflags=creationflags,
                 )
                 output, _stderr = process.communicate(
                     timeout=max(0.0, deadline - time.monotonic())
