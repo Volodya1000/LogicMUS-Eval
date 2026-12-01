@@ -151,6 +151,11 @@ def _execute(  # pylint: disable=too-many-arguments,too-many-positional-argument
         raise ValueError("indeterminate_policy must be halt or retry")
     if policy == "halt" and any(state.indeterminate for state in states.values()):
         _snapshot(root, manifest, ready, journal)
+        if ready.config.hosted is not None:
+            raise ValueError(
+                "Hosted indeterminate delivery stays halted; retry is forbidden. "
+                "Inspect history offline."
+            )
         raise ValueError(
             "Run contains indeterminate HTTP attempts; inspect history and explicitly choose retry"
         )

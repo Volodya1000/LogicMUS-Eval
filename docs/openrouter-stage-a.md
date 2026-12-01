@@ -132,3 +132,35 @@ Public official documentation was read without authentication or inference:
 No model catalog snapshot or real schema compatibility is asserted by this PR.
 Real API/account behavior, hosted execution isolation, Linux production setup,
 Windows hosted runtime and scientific eligibility remain unverified/blocked.
+
+## Revision after independent request changes
+
+Legacy confirmation contracts, freeze/prospective inventory/binding, admission,
+backend calibration and development/infrastructure smoke verification explicitly
+require the existing local backend and local saved identity. Hosted configuration,
+synthetic capability records and hosted observations/attempts are refused before
+legacy evidence can pass. This adds no hosted admission route; that remains E.
+Existing valid local rules, data, evidence files and historical reports are not
+rewritten.
+
+The worker also sanitizes the known JSON document in `message.content`, with the
+same depth/node bounds, before its first temporary write or returned envelope.
+Sensitive structured values are masked while field names/shape are retained, so
+sanitation cannot turn an extra-field schema failure into a valid prediction.
+Opaque content is masked; a bounded structure-limit marker retains its processing
+error category. No returned Python is executed.
+
+Communication completion is distinct from child reaping. Cleanup confirms a
+bounded `wait` and thread termination under one common monotonic cleanup deadline;
+otherwise it reports failed cleanup/unknown delivery and stops dispatch. Benign
+controllable communication-error and blocked-input fixtures check this contract.
+Framing accounting includes the CRLF after every data chunk as well as size lines,
+status/interim headers, zero chunk and trailers; exact-cap and cap-minus-one tests
+use ordinary well-formed chunked JSON. Explicit null for a supported wire option
+is also refused, preserving config omission as the separate supported choice.
+
+Hosted crash-after-intent recovery stays halted without another POST, and its CLI
+message/help does not advise retry. The existing local explicit retry policy is
+unchanged. These revisions use only synthetic placeholders and numeric loopback
+fixtures; they add no model API access, funded run, generated-code execution,
+scientific artifacts or stages S/B/C/D/E.

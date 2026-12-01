@@ -14,6 +14,7 @@ from typer.testing import CliRunner
 
 from logicmus_eval.analysis.sources import _condition_hash, conditions, load_snapshots
 from logicmus_eval.cli import app
+from logicmus_eval.runner import inference
 from logicmus_eval.runner.config import RunConfig
 from logicmus_eval.runner.execution import initialize_run, new_run, resume_run
 from logicmus_eval.runner.inference import JournalExtractor
@@ -503,3 +504,70 @@ def corrupt_hosted_evidence(events, mutation):
         extra["attempt"] = 2
         extra["cycle_attempt"] = 2
         events.append(extra)
+
+
+def test_hosted_crash_after_intent_halts_without_resend_or_retry_hint(
+    series, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("LOGICMUS_FAKE_KEY", "FAKE_ONLY_KEY")
+
+    def interrupted(**_kwargs):
+        raise KeyboardInterrupt("controlled fixture after durable intent, before I/O")
+
+    with fake_http() as (url, received):
+        root = tmp_path / "intent-crash"
+        with monkeypatch.context() as patch:
+            patch.setattr(inference, "request_hosted", interrupted)
+            with pytest.raises(KeyboardInterrupt):
+                new_run(hosted_config_for(series, url), root)
+        for policy in ("halt", "retry"):
+            result = CliRunner().invoke(
+                app,
+                [
+                    "experiment-resume",
+                    "--run-dir",
+                    str(root),
+                    "--indeterminate-policy",
+                    policy,
+                ],
+            )
+            assert result.exit_code == 1
+            assert "choose retry" not in result.output
+            assert "forbidden" in result.output or "halted" in result.output
+            assert not received
+        report = json.loads((root / "report.json").read_text())
+        assert report["runner_provenance"]["indeterminate"] == 1
+        assert report["runner_provenance"]["http_attempts"] == 1
+
+
+def test_resume_help_explains_local_only_retry():
+    result = CliRunner().invoke(app, ["experiment-resume", "--help"])
+    assert result.exit_code == 0
+    assert "local-only" in result.output
+
+
+def test_structured_content_masking_preserves_schema_rejection(
+    series, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("LOGICMUS_FAKE_KEY", "FAKE_ONLY_KEY")
+    content = json.dumps(
+        {
+            "reasoning": "fixture",
+            "is_sat": True,
+            "conflict_core": [],
+            "authorization": "STRUCTURED_PLACEHOLDER",
+        }
+    )
+    payload = {
+        "model": "test/model-20261201",
+        "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+    }
+    with fake_http(payload=payload) as (url, _received):
+        root = tmp_path / "masked-content"
+        report = new_run(hosted_config_for(series, url), root)
+    assert all(detail.error_type.value == "schema_error" for detail in report.details)
+    assert all(
+        b"STRUCTURED_PLACEHOLDER" not in path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file()
+    )

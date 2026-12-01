@@ -12,6 +12,7 @@ from logicmus_eval.models.evaluation import ExtractionMetadata
 from logicmus_eval.models.extraction import ExtractionResult
 from logicmus_eval.models.hosted import HttpLimits
 from logicmus_eval.runner.openrouter import (
+    CONTENT_STRUCTURE_LIMIT,
     check_json_structure,
     reject_nonfinite,
     unique_pairs,
@@ -78,6 +79,14 @@ def parse_response[T: BaseModel](
             stage=EvaluationErrorStage.SCHEMA,
             metadata=metadata,
             raw_response=repr(content),
+        )
+    if content_limits is not None and content == CONTENT_STRUCTURE_LIMIT:
+        raise ExtractorError(
+            "Hosted content JSON structure limit exceeded",
+            error_type=EvaluationErrorType.SCHEMA_ERROR,
+            stage=EvaluationErrorStage.SCHEMA,
+            metadata=metadata,
+            raw_response=content,
         )
     if content_limits is not None:
         try:

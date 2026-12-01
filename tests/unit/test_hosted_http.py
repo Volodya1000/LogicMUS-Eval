@@ -9,6 +9,7 @@ import pytest
 
 from logicmus_eval.models.hosted import HOSTED_RESULT
 from logicmus_eval.models.llm import LLMToZ3Response
+from logicmus_eval.runner import transport
 from logicmus_eval.runner.openrouter import strict_schema
 from logicmus_eval.runner.transport import request_hosted
 from tests.hosted_fixtures import fake_http, request_for
@@ -268,3 +269,155 @@ def test_nonfinite_json_body_is_a_saved_processing_error():
     assert result.kind == "success"
     assert result.envelope["body_json_error"] is True
     assert result.charging == "unknown"
+
+
+def test_structured_content_is_sanitized_before_envelope_output():
+    content = {
+        "reasoning": "benign fixture",
+        "is_sat": True,
+        "conflict_core": [],
+        "authorization": "STRUCTURED_PLACEHOLDER",
+        "nested": {"cookie": "COOKIE_PLACEHOLDER"},
+    }
+    payload = {
+        "model": "test/model-20261201",
+        "choices": [{"message": {"content": json.dumps(content)}}],
+    }
+    with fake_http(payload=payload) as (url, _received):
+        result = request_hosted(**request_for(url), api_key=None)
+    assert "STRUCTURED_PLACEHOLDER" not in result.model_dump_json()
+    assert "COOKIE_PLACEHOLDER" not in result.model_dump_json()
+    assert (
+        json.loads(result.envelope["choices"][0]["message"]["content"])["reasoning"]
+        == "benign fixture"
+    )
+
+
+@pytest.mark.parametrize("parameter", ["seed", "reasoning"])
+def test_supported_wire_null_is_rejected_before_post(parameter):
+    with fake_http() as (url, received):
+        request = request_for(url)
+        request["body"][parameter] = None
+        with pytest.raises(ValueError, match="null|omission"):
+            request_hosted(**request, api_key=None)
+        assert not received
+
+
+def test_complete_chunk_framing_budget_includes_data_delimiters():
+    raw = b" " * 30 + b"{}"  # Two ordinary 16-byte data chunks.
+    with fake_http(raw=raw, chunked=True) as (url, received):
+        first = request_hosted(**request_for(url), api_key=None)
+    assert first.kind == "success"
+    # Two size lines (4 bytes each), two CRLF data delimiters, final 0 line and trailer terminator.
+    exact = received.response_header_bytes[0] + 8 + 4 + 3 + 2
+    for limit, expected in ((exact, "success"), (exact - 1, "transport_unknown")):
+        with fake_http(raw=raw, chunked=True) as (url, _received):
+            result = request_hosted(
+                **request_for(url, header_bytes=limit), api_key=None
+            )
+        assert result.kind == expected
+        if expected == "transport_unknown":
+            assert result.reason == "headers_too_large"
+
+
+def test_communication_exception_still_requires_actual_reaping(monkeypatch):
+    actual_popen = transport.subprocess.Popen
+    children = []
+
+    def launch(*args, **kwargs):
+        child = actual_popen(*args, **kwargs)  # pylint: disable=consider-using-with
+
+        def unavailable(*_args, **_kwargs):
+            raise OSError("controllable communication fixture")
+
+        monkeypatch.setattr(child, "communicate", unavailable)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(transport.subprocess, "Popen", launch)
+    try:
+        with fake_http() as (url, received):
+            result = request_hosted(
+                **request_for(url, cleanup_deadline_seconds=0.5), api_key=None
+            )
+        assert result.kind == "transport_unknown"
+        assert result.cleanup == "reaped"
+        assert children[0].returncode is not None
+        assert not received
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=1)
+
+
+def test_unconfirmed_reap_is_reported_as_failed_cleanup(monkeypatch):
+    actual_popen = transport.subprocess.Popen
+    children, waits = [], []
+
+    def launch(*args, **kwargs):
+        child = actual_popen(*args, **kwargs)  # pylint: disable=consider-using-with
+        original_wait = child.wait
+
+        def communication_error(*_args, **_kwargs):
+            raise OSError("controllable communication fixture")
+
+        def unavailable_wait(timeout=None):
+            waits.append(timeout)
+            raise transport.subprocess.TimeoutExpired("trusted fixture", timeout)
+
+        monkeypatch.setattr(child, "communicate", communication_error)
+        monkeypatch.setattr(child, "wait", unavailable_wait)
+        children.append((child, original_wait))
+        return child
+
+    monkeypatch.setattr(transport.subprocess, "Popen", launch)
+    try:
+        with fake_http() as (url, _received):
+            result = request_hosted(
+                **request_for(url, cleanup_deadline_seconds=0.5), api_key=None
+            )
+        assert result.kind == "transport_unknown"
+        assert result.cleanup == "failed"
+        assert result.charging == "unknown"
+        assert waits and 0 <= waits[0] <= 0.5
+    finally:
+        for child, wait in children:
+            if child.poll() is None:
+                child.kill()
+            wait(timeout=1)
+
+
+def test_total_deadline_interrupts_blocked_input_pipe(monkeypatch):
+    actual_popen = transport.subprocess.Popen
+    children = []
+
+    def launch(_command, **kwargs):
+        # Trusted benign harness deliberately does not consume stdin.
+        child = actual_popen(  # pylint: disable=consider-using-with
+            [transport.sys.executable, "-c", "import time; time.sleep(5)"], **kwargs
+        )
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(transport.subprocess, "Popen", launch)
+    try:
+        with fake_http() as (url, received):
+            request = request_for(
+                url, http_total_deadline_seconds=0.4, cleanup_deadline_seconds=0.4
+            )
+            request["body"]["messages"][0]["content"] = "benign fixture " * 20000
+            started = time.monotonic()
+            result = request_hosted(**request, api_key=None)
+            elapsed = time.monotonic() - started
+        assert result.kind == "transport_unknown"
+        assert result.reason == "deadline_exceeded"
+        assert result.cleanup == "reaped"
+        assert elapsed < 1.2
+        assert children[0].returncode is not None
+        assert not received
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=1)

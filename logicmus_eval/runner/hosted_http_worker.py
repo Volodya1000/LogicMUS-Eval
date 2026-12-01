@@ -21,6 +21,7 @@ from logicmus_eval.runner.openrouter import (
     fixture_url,
     json_text,
     sanitize,
+    sanitize_response,
 )
 
 
@@ -32,6 +33,7 @@ class ResponseParser(Protocol):
     _read_status: Callable[[http.client.HTTPResponse], tuple[str, int, str]]
     _read_next_chunk_size: Callable[[http.client.HTTPResponse], int]
     _read_and_discard_trailer: Callable[[http.client.HTTPResponse], None]
+    _get_chunk_left: Callable[[http.client.HTTPResponse], int | None]
 
 
 class SocketReader(Protocol):
@@ -78,7 +80,7 @@ def main() -> None:  # pylint: disable=too-many-locals,too-many-statements,too-m
                 value = bounded_json(
                     text, limits.json_depth, limits.json_nodes, decimal_text=True
                 )
-                cleaned = sanitize(value, incoming.api_key)
+                cleaned = sanitize_response(value, incoming.api_key, limits)
                 if cleaned != value:
                     text = json_text(cleaned)
             except (ValueError, RecursionError):
@@ -140,10 +142,34 @@ def main() -> None:  # pylint: disable=too-many-locals,too-many-statements,too-m
         assert response.fp is not None
         bounded_headers(response.fp)
 
+    def chunk_left(response: http.client.HTTPResponse) -> int | None:
+        remaining = response.chunk_left
+        if not remaining:
+            if remaining is not None:
+                assert response.fp is not None
+                nonlocal header_count
+                # Include the data delimiter in the same actual-read framing cap.
+                delimiter = response.fp.read(
+                    min(2, limits.header_bytes - header_count + 1)
+                )
+                header_count += len(delimiter)
+                if header_count > limits.header_bytes:
+                    raise HeaderLimit
+                if delimiter != b"\r\n":
+                    raise http.client.IncompleteRead(b"")
+            remaining = chunk_size(response)
+            if remaining == 0:
+                trailer(response)
+                response.close()
+                remaining = None
+            response.chunk_left = remaining
+        return remaining
+
     # Private CPython 3.13 parser hooks are confined to this disposable process.
     # Count status/interim headers/chunk metadata/trailers in one shared byte cap.
     cast(HeaderParser, cast(object, http.client))._read_headers = bounded_headers  # pylint: disable=protected-access
     parser = cast(ResponseParser, cast(object, http.client.HTTPResponse))
+    parser._get_chunk_left = chunk_left  # pylint: disable=protected-access
     parser._read_status = status_line  # pylint: disable=protected-access
     parser._read_next_chunk_size = chunk_size  # pylint: disable=protected-access
     parser._read_and_discard_trailer = trailer  # pylint: disable=protected-access

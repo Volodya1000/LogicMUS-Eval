@@ -16,7 +16,12 @@ from logicmus_eval.confirmation.infrastructure_evidence import (
     _check_infrastructure_release_smoke,
     _real_http,
 )
-from logicmus_eval.confirmation.io import local, read_json
+from logicmus_eval.confirmation.io import (
+    local,
+    read_json,
+    require_local_backend,
+    require_local_identity,
+)
 from logicmus_eval.confirmation.models import (
     BackendEvidence,
     ReleaseSpec,
@@ -32,6 +37,8 @@ from logicmus_eval.runner.snapshot import read_snapshot
 # Calibration and attestation are checked together against the exact planned run.
 # pylint: disable=too-many-locals,too-many-branches
 def check_backend(root: Path, spec: ReleaseSpec, configs: dict[str, RunConfig]) -> None:
+    for config in configs.values():
+        require_local_backend(config)
     supplied = read_json(root / "backend.evidence.json")
     if supplied.keys() != configs.keys():
         raise ValueError("Backend evidence must cover every logical run")
@@ -58,6 +65,7 @@ def check_backend(root: Path, spec: ReleaseSpec, configs: dict[str, RunConfig]) 
         calibration = read_snapshot(
             calibration_root, [calibration_root / "report.json"]
         )
+        require_local_identity(calibration.manifest.payload.identity)
         calibration_config = calibration.manifest.payload.identity.config
         calibration_ready = preflight(calibration_config)
         if calibration_config.infrastructure_smoke is not None and (
@@ -128,6 +136,8 @@ def check_backend(root: Path, spec: ReleaseSpec, configs: dict[str, RunConfig]) 
 # A smoke is checked as a whole, with every stored model outcome retained.
 # pylint: disable=too-many-locals,too-many-branches
 def check_smoke(root: Path, spec: ReleaseSpec, configs: dict[str, RunConfig]) -> None:
+    for config in configs.values():
+        require_local_backend(config)
     supplied = read_json(root / "smoke.evidence.json")
     if supplied.keys() != configs.keys():
         raise ValueError("Real smoke evidence must cover every logical run")
@@ -144,6 +154,7 @@ def check_smoke(root: Path, spec: ReleaseSpec, configs: dict[str, RunConfig]) ->
         _artifacts(root, evidence.artifacts)
         smoke_root = local(root, evidence.run_dir)
         snapshot = read_snapshot(smoke_root, [smoke_root / "report.json"])
+        require_local_identity(snapshot.manifest.payload.identity)
         saved = snapshot.manifest.payload.identity
         observed_config = saved.config
         # Only dataset purpose/selection changes for the development smoke.

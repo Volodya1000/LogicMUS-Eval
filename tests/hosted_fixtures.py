@@ -80,6 +80,7 @@ class RecordedRequests(list):
     def __init__(self):
         super().__init__()
         self.methods = []
+        self.response_header_bytes = []
 
 
 @contextmanager
@@ -145,6 +146,9 @@ def fake_http(  # pylint: disable=too-many-arguments,too-many-locals
                             declared_length if declared_length is not None else len(raw)
                         ),
                     )
+                received.response_header_bytes.append(
+                    sum(map(len, self._headers_buffer)) + 2
+                )  # pylint: disable=protected-access
                 self.end_headers()
                 for offset in range(0, len(raw), 16):
                     time.sleep(delay)

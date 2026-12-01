@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from logicmus_eval.analysis.plan import AnalysisPlan
+from logicmus_eval.confirmation.io import require_local_identity
 from logicmus_eval.confirmation.prospective import validate_template
 from logicmus_eval.experiment_plan import ExperimentPlan
 from logicmus_eval.hashing import compute_file_sha256
@@ -87,6 +88,7 @@ def verify_binding(
         raise ValueError("Analysis binding changed scientific content")
     for name, root in runs.items():
         saved = read_snapshot(root.resolve(), [root.resolve() / "report.json"])
+        require_local_identity(saved.manifest.payload.identity)
         for state in saved.states.values():
             for attempt in state.attempts:
                 if datetime.fromisoformat(attempt.intent.at) < datetime.fromisoformat(

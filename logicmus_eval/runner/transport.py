@@ -11,7 +11,7 @@ import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -185,6 +185,8 @@ def validate_request(  # pylint: disable=too-many-boolean-expressions
     }
     if not sent_fields <= set(profile.capabilities.supported_parameters):
         raise ValueError("Unsupported or unknown hosted parameter on wire")
+    if any(body[field] is None for field in sent_fields):
+        raise ValueError("Explicit wire null is forbidden; use config omission")
     generation = HostedGeneration.model_validate(
         {
             "temperature": None,
@@ -237,6 +239,35 @@ def validate_request(  # pylint: disable=too-many-boolean-expressions
     return sent
 
 
+def _cleanup_http_worker(
+    process: subprocess.Popen[bytes], communication: threading.Thread, seconds: float
+) -> Literal["reaped", "failed"]:
+    """A done communication thread is not proof that its child was waited for."""
+    deadline = time.monotonic() + seconds
+    failed = False
+    if sys.platform == "linux" and process.poll() is None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            failed = True
+    try:
+        process.wait(timeout=max(0.0, deadline - time.monotonic()))
+    except (OSError, subprocess.TimeoutExpired):
+        failed = True
+    if communication.ident is not None:
+        communication.join(max(0.0, deadline - time.monotonic()))
+    if communication.is_alive() or process.returncode is None:
+        return "failed"
+    if process.stdin is not None and not process.stdin.closed:
+        try:
+            process.stdin.close()
+        except OSError:
+            failed = True
+    return "failed" if failed else "reaped"
+
+
 def request_hosted(  # pylint: disable=too-many-arguments,too-many-locals,too-many-statements,too-many-branches
     *,
     url: str,
@@ -261,7 +292,7 @@ def request_hosted(  # pylint: disable=too-many-arguments,too-many-locals,too-ma
     deadline = started + limits.http_total_deadline_seconds
     reason: UnknownReason | None = None
     wire = WireResult()
-    cleanup = "reaped"
+    cleanup: Literal["reaped", "failed"] = "failed"
     with tempfile.TemporaryDirectory(prefix="logicmus-http-") as temporary:
         output = Path(temporary) / "response.json"
         incoming = (
@@ -296,8 +327,8 @@ def request_hosted(  # pylint: disable=too-many-arguments,too-many-locals,too-ma
         # Exactly one communication call owns stdin progress and closes the pipe.
         # The supervisor cancels the underlying process, then bounds thread/reap cleanup.
         communication = threading.Thread(target=communicate_once, daemon=True)
-        communication.start()
         try:
+            communication.start()
             while not done.is_set():
                 remaining = deadline - time.monotonic()
                 if cancel is not None and cancel.is_set():
@@ -308,14 +339,9 @@ def request_hosted(  # pylint: disable=too-many-arguments,too-many-locals,too-ma
                     break
                 done.wait(min(remaining, 0.05))
         finally:
-            if sys.platform == "linux" and process.poll() is None:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            communication.join(limits.cleanup_deadline_seconds)
-            if communication.is_alive():
-                cleanup = "failed"
+            cleanup = _cleanup_http_worker(
+                process, communication, limits.cleanup_deadline_seconds
+            )
         if failed.is_set() and reason is None:
             reason = "io_error"
         if output.exists():

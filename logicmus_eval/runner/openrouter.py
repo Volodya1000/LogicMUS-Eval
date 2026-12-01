@@ -15,6 +15,7 @@ from logicmus_eval.models.hosted import (
     HostedObservation,
     HostedProfile,
     HostedUsage,
+    HttpLimits,
 )
 
 JSON_OBJECT = TypeAdapter(dict[str, JsonValue])
@@ -116,27 +117,80 @@ def validate_schema(profile: HostedProfile, schema: dict[str, JsonValue]) -> Non
         raise ValueError("Exact strict schema capability is unknown")
 
 
-def sanitize(value: JsonValue, credential: str | None) -> JsonValue:
+SENSITIVE_FIELDS = frozenset(
+    {
+        "authorization",
+        "api_key",
+        "access_token",
+        "secret",
+        "cookie",
+        "set_cookie",
+        "headers",
+    }
+)
+
+
+def sanitize(
+    value: JsonValue, credential: str | None, *, mask_fields: bool = False
+) -> JsonValue:
     if isinstance(value, dict):
-        return {
-            str(sanitize(key, credential)): sanitize(item, credential)
-            for key, item in value.items()
-            if key.lower().replace("-", "_")
-            not in {
-                "authorization",
-                "api_key",
-                "access_token",
-                "secret",
-                "cookie",
-                "set_cookie",
-                "headers",
-            }
-        }
+        cleaned: dict[str, JsonValue] = {}
+        for key, item in value.items():
+            sensitive = key.lower().replace("-", "_") in SENSITIVE_FIELDS
+            if sensitive and not mask_fields:
+                continue
+            cleaned[str(sanitize(key, credential))] = (
+                "[REDACTED]"
+                if sensitive
+                else sanitize(item, credential, mask_fields=mask_fields)
+            )
+        return cleaned
     if isinstance(value, list):
-        return [sanitize(item, credential) for item in value]
+        return [sanitize(item, credential, mask_fields=mask_fields) for item in value]
     if isinstance(value, str) and credential:
         return value.replace(credential, "[REDACTED]")
     return value
+
+
+CONTENT_STRUCTURE_LIMIT = "[REDACTED content: JSON structure limit exceeded]"
+CONTENT_OPAQUE = "[REDACTED content: not a bounded JSON object]"
+
+
+def sanitize_response(
+    raw: dict[str, JsonValue], credential: str | None, limits: HttpLimits
+) -> dict[str, JsonValue]:
+    """Sanitize the known structured content boundary before any output or write."""
+    cleaned = JSON_OBJECT.validate_python(sanitize(raw, credential))
+    choices = cleaned.get("choices")
+    if not isinstance(choices, list):
+        return cleaned
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        message = choice.get("message")
+        if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+            continue
+        content = message["content"]
+        assert isinstance(content, str)
+        if not content.strip():
+            continue
+        try:
+            check_json_structure(content, limits.json_depth, limits.json_nodes)
+        except ValueError:
+            message["content"] = CONTENT_STRUCTURE_LIMIT
+            continue
+        try:
+            structured = bounded_json(
+                content, limits.json_depth, limits.json_nodes, decimal_text=True
+            )
+        except ValueError:
+            message["content"] = CONTENT_OPAQUE
+            continue
+        # Preserve field shape so sanitation cannot heal an invalid schema.
+        sanitized = sanitize(structured, credential, mask_fields=True)
+        if sanitized != structured:
+            message["content"] = json_text(sanitized)
+    return cleaned
 
 
 def text_field(value: JsonValue) -> str | None:
