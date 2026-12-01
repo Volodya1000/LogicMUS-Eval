@@ -3,6 +3,7 @@
 import http.client
 import io
 import os
+import re
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -148,6 +149,19 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def response_length(headers: http.client.HTTPMessage) -> int | None:
+    lengths = headers.get_all("Content-Length")
+    if not lengths:
+        return None
+    if (
+        len(lengths) != 1
+        or headers.get_all("Transfer-Encoding") is not None
+        or re.fullmatch(r"[0-9]+", lengths[0]) is None
+    ):
+        raise ValueError("Unsupported response length/framing metadata")
+    return int(lengths[0])
+
+
 BODY_OPAQUE = "[REDACTED unparseable or incomplete provider body]"
 
 
@@ -284,6 +298,7 @@ def main() -> None:  # pylint: disable=too-many-locals,too-many-statements,too-m
         incoming.url, data=incoming.sent_body.encode(), headers=headers, method="POST"
     )
     save()
+    body_complete = False
     try:
         try:
             response = build_opener(
@@ -313,6 +328,7 @@ def main() -> None:  # pylint: disable=too-many-locals,too-many-statements,too-m
             if not content_supported or not transfer_supported:
                 result.reason = "unsupported_compression"
                 return
+            length = response_length(response.headers)
             # Connect timeout includes headers/upload. Parent supervises *all* I/O.
             actual = cast(
                 http.client.HTTPResponse,
@@ -337,12 +353,14 @@ def main() -> None:  # pylint: disable=too-many-locals,too-many-statements,too-m
                     break
                 save()
                 if not part:
-                    length = response.headers.get("Content-Length")
-                    if length is not None and int(length) != result.observed_bytes:
+                    if length is not None and length != result.observed_bytes:
                         result.reason = "incomplete"
                     else:
-                        result.incomplete = False
+                        body_complete = True
                     break
+        # A successful read alone does not prove successful response close/exit.
+        if body_complete:
+            result.incomplete = False
     except http.client.IncompleteRead:
         result.reason = "incomplete"
     except HeaderLimit:

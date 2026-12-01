@@ -83,6 +83,11 @@ class RecordedRequests(list):
         self.response_header_bytes = []
 
 
+def send_fixture_headers(handler, name, values):
+    for value in values if isinstance(values, list) else [values]:
+        handler.send_header(name, str(value))
+
+
 @contextmanager
 def fake_http(  # pylint: disable=too-many-arguments,too-many-locals
     *,
@@ -139,19 +144,16 @@ def fake_http(  # pylint: disable=too-many-arguments,too-many-locals
                 if huge_header:
                     self.send_header("X-Large", "x" * 1024)
                 if encoding:
-                    for coding in [encoding] if isinstance(encoding, str) else encoding:
-                        self.send_header("Content-Encoding", coding)
+                    send_fixture_headers(self, "Content-Encoding", encoding)
                 if transfer_encoding is not None:
-                    for coding in transfer_encoding:
-                        self.send_header("Transfer-Encoding", coding)
+                    send_fixture_headers(self, "Transfer-Encoding", transfer_encoding)
                 if chunked:
                     self.send_header("Transfer-Encoding", "chunked")
                 elif not eof:
-                    self.send_header(
+                    send_fixture_headers(
+                        self,
                         "Content-Length",
-                        str(
-                            declared_length if declared_length is not None else len(raw)
-                        ),
+                        declared_length if declared_length is not None else len(raw),
                     )
                 if interrupted_headers:
                     self.wfile.write(b"".join(self._headers_buffer))  # pylint: disable=protected-access

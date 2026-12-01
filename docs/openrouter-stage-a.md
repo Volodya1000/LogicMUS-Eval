@@ -197,3 +197,16 @@ needed. Hosted profile traces retain only correctly typed known fields, with
 unknown values kept in the sanitized raw envelope. A non-string observed model
 becomes a typed profile mismatch, so saved-response replay cannot get stuck on a
 Python type error. Existing local profile handling is unchanged.
+
+Length framing is explicitly single-valued: a present Content-Length must be one
+nonnegative ASCII decimal value, with no Transfer-Encoding alongside it. Repeated
+lengths are unsupported even when equal. The benign loopback property uses equal
+length declarations; a pure metadata check covers choosing one framing scheme,
+without sending conflicting traffic or reproducing any vulnerability.
+
+Body completeness is confirmed only after successful response-context exit.
+Every worker error, abnormal exit or unconfirmed cleanup is normalized before
+parsing an envelope or computing its hash/charging observation: incomplete,
+unknown charging, no complete response hash, and halted dispatch. Controlled typed
+checkpoints and a completion-status fixture cover these failure properties; thread
+completion and even readable output alone cannot prove a successful worker exit.

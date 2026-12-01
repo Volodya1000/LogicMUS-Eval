@@ -554,3 +554,68 @@ def test_all_content_coding_metadata_is_checked_before_body_read():
     assert result.observed_bytes == 0
     assert result.response_sha256 is None
     assert result.charging == "unknown"
+
+
+def test_repeated_equal_length_metadata_is_refused_before_body_read():
+    with fake_http(raw=b"{}", declared_length=[2, 2]) as (url, received):
+        result = request_hosted(**request_for(url), api_key=None)
+    assert len(received) == 1
+    assert result.kind == "transport_unknown"
+    assert result.incomplete is True
+    assert result.observed_bytes == 0
+    assert result.response_sha256 is None
+    assert result.charging == "unknown"
+
+
+def test_only_one_length_or_transfer_framing_is_supported():
+    headers = hosted_http_worker.http.client.HTTPMessage()
+    headers["Content-Length"] = "2"
+    headers["Transfer-Encoding"] = "chunked"
+    with pytest.raises(ValueError, match="framing"):
+        hosted_http_worker.response_length(headers)
+
+
+def test_worker_error_cannot_retain_a_complete_checkpoint(monkeypatch):
+    checkpoint = transport.WireResult(
+        status=200, incomplete=False, reason="io_error", prefix='{"usage":{"cost":0}}'
+    )
+    monkeypatch.setattr(
+        transport.WireResult,
+        "model_validate_json",
+        classmethod(lambda _cls, _data: checkpoint),
+    )
+    with fake_http() as (url, received):
+        result = request_hosted(**request_for(url), api_key=None)
+    assert len(received) == 1
+    assert result.kind == "transport_unknown"
+    assert result.incomplete is True
+    assert result.response_sha256 is None
+    assert result.charging == "unknown"
+
+
+def test_nonzero_worker_exit_cannot_confirm_a_complete_checkpoint(monkeypatch):
+    actual_popen = transport.subprocess.Popen
+
+    def launch(*args, **kwargs):
+        child = actual_popen(*args, **kwargs)  # pylint: disable=consider-using-with
+        communicate = child.communicate
+
+        def completed_with_error(*_args, **_kwargs):
+            output = communicate(*_args, **_kwargs)
+            child.returncode = (
+                1  # Controlled completion status, after actual wait/reap.
+            )
+            return output
+
+        monkeypatch.setattr(child, "communicate", completed_with_error)
+        return child
+
+    monkeypatch.setattr(transport.subprocess, "Popen", launch)
+    with fake_http() as (url, received):
+        result = request_hosted(**request_for(url), api_key=None)
+    assert len(received) == 1
+    assert result.cleanup == "reaped"
+    assert result.kind == "transport_unknown"
+    assert result.incomplete is True
+    assert result.response_sha256 is None
+    assert result.charging == "unknown"

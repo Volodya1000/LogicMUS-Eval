@@ -360,12 +360,13 @@ def request_hosted(  # pylint: disable=too-many-arguments,too-many-locals,too-ma
                 wire = WireResult.model_validate_json(result_bytes)
         if reason is None and time.monotonic() > deadline:
             reason = "deadline_exceeded"
-    if cleanup == "failed":
+    if cleanup == "failed" or (reason is None and process.returncode != 0):
         reason = "io_error"
     if reason is not None:
         wire.reason = reason
+    if wire.reason is not None:
         wire.incomplete = True
-    elif wire.reason is None and (wire.status is None or wire.incomplete):
+    elif wire.status is None or wire.incomplete:
         wire.reason = "incomplete" if wire.status is not None else "io_error"
         wire.incomplete = True
     envelope: dict[str, JsonValue] = {}
