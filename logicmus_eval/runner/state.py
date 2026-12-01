@@ -1,17 +1,22 @@
 """Validated replay shared by live execution and historical snapshot readers."""
 
+import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from logicmus_eval.models.evaluation import EvaluationCaseReport
+from logicmus_eval.models.hosted import ALLOWED_RESPONSE_HEADERS
+from logicmus_eval.runner.openrouter import JSON_OBJECT, observation
 from logicmus_eval.runner.preflight import Job, digest
 from logicmus_eval.runner.snapshot_models import (
     JOURNAL_EVENTS,
     AttemptResult,
     FinalizedEvent,
+    HostedUnknownEvent,
     InventoryJob,
     JournalEvent,
+    RequestErrorEvent,
     ResponseEvent,
     StartedEvent,
 )
@@ -29,7 +34,7 @@ class JobState:
 
     @property
     def indeterminate(self) -> bool:
-        return bool(self.last and self.last["status"] == "started")
+        return bool(self.last and self.last["status"] in {"started", "hosted_unknown"})
 
 
 @dataclass
@@ -40,7 +45,9 @@ class SavedAttempt:
     @property
     def status(
         self,
-    ) -> Literal["started", "response", "request_error", "indeterminate_retry"]:
+    ) -> Literal[
+        "started", "response", "request_error", "indeterminate_retry", "hosted_unknown"
+    ]:
         return self.result.kind if self.result else "started"
 
 
@@ -79,6 +86,18 @@ class SavedState:
             event.response
         ):
             raise ValueError("response checksum differs")
+        intent = self.last.intent
+        if intent.request.hosted is not None:
+            if not isinstance(
+                event, (ResponseEvent, RequestErrorEvent, HostedUnknownEvent)
+            ):
+                raise ValueError("Blind hosted retry is forbidden")
+            verify_hosted_result(intent, event)
+        elif isinstance(event, HostedUnknownEvent) or (
+            isinstance(event, (ResponseEvent, RequestErrorEvent))
+            and (event.hosted_result is not None or event.event_version is not None)
+        ):
+            raise ValueError("Hosted result on local intent")
         self.last.result = event
 
     def finalize(self, event: FinalizedEvent, job: InventoryJob) -> None:
@@ -93,6 +112,78 @@ class SavedState:
         ):
             raise ValueError("outcome differs from planned case")
         self.outcome = outcome
+
+
+def verify_hosted_result(  # pylint: disable=too-many-branches,too-many-boolean-expressions,too-many-locals
+    intent: StartedEvent, event: ResponseEvent | RequestErrorEvent | HostedUnknownEvent
+) -> None:
+    result = event.hosted_result
+    profile, backend = intent.request.hosted_profile, intent.request.hosted
+    if (
+        result is None
+        or profile is None
+        or backend is None
+        or event.event_version != "hosted-event-v1"
+    ):
+        raise ValueError("Missing hosted result identity")
+    if (result.sent_body, result.sent_body_sha256, result.sanitized_url) != (
+        intent.sent_body,
+        intent.sent_body_sha256,
+        intent.request.url,
+    ):
+        raise ValueError("Hosted result differs from intent")
+    envelope = (
+        event.response
+        if isinstance(event, ResponseEvent)
+        else (
+            event.error_response
+            if isinstance(event, RequestErrorEvent)
+            else result.envelope
+        )
+    )
+    if (
+        envelope != result.envelope
+        or result.envelope.get("raw_body") != result.sanitized_prefix
+        or result.envelope.get("http_status") != result.http_status
+    ):
+        raise ValueError("Hosted result envelope/status differs")
+    body = JSON_OBJECT.validate_python(
+        intent.request.body.model_dump(mode="json", by_alias=True, exclude_unset=True)
+    )
+    if result.observation != observation(body, profile, result.envelope):
+        raise ValueError("Hosted normalized observation differs")
+    charging = "reported" if result.observation.usage.cost is not None else "unknown"
+    if (
+        result.charging != charging
+        or result.deadline_seconds != backend.limits.http_total_deadline_seconds
+    ):
+        raise ValueError("Hosted charging/deadline differs")
+    incomplete = isinstance(event, HostedUnknownEvent)
+    if result.incomplete != incomplete or (
+        not incomplete and result.cleanup != "reaped"
+    ):
+        raise ValueError("Hosted completeness/cleanup differs")
+    expected_hash = (
+        None
+        if incomplete
+        else hashlib.sha256(result.sanitized_prefix.encode()).hexdigest()
+    )
+    if result.response_sha256 != expected_hash:
+        raise ValueError("Hosted sanitized response digest differs")
+    status = result.http_status
+    if isinstance(event, ResponseEvent) and (status is None or not 200 <= status < 300):
+        raise ValueError("Hosted success status differs")
+    if isinstance(event, RequestErrorEvent) and (status is None or 200 <= status < 300):
+        raise ValueError("Hosted rejection status differs")
+    cap = (
+        backend.limits.success_bytes
+        if status is not None and 200 <= status < 300
+        else backend.limits.error_bytes
+    )
+    if result.observed_bytes > cap + 1 or len(result.sanitized_prefix.encode()) > cap:
+        raise ValueError("Hosted result exceeds byte cap")
+    if not set(result.headers) <= set(ALLOWED_RESPONSE_HEADERS):
+        raise ValueError("Hosted headers differ from allowlist")
 
 
 def replay_inventory(

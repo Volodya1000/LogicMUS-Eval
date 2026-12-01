@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from logicmus_eval.analysis.plan import AnalysisPlan, Selection
+from logicmus_eval.confirmation.io import require_local_backend
 from logicmus_eval.experiment_plan import ExperimentCell, ExperimentPlan
 from logicmus_eval.runner.config import RunConfig
 from logicmus_eval.runner.preflight import digest
@@ -69,6 +70,8 @@ def validate_template(
     Logical run names occupy run_ids only in the template. Statistical settings,
     selectors, weights (none) and all other fields remain ordinary AnalysisPlan.
     """
+    for config in configs.values():
+        require_local_backend(config)
     if template.purpose != plan.purpose or template.mode != "primary":
         raise ValueError("Prospective plan must be primary and match purpose")
     if any(config.infrastructure_smoke is not None for config in configs.values()):

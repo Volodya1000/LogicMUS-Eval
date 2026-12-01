@@ -8,7 +8,12 @@ from typing import Any
 
 from logicmus_eval.analysis.plan import AnalysisPlan
 from logicmus_eval.confirmation.inventory import families, inventory
-from logicmus_eval.confirmation.io import check_admission, local, read_json
+from logicmus_eval.confirmation.io import (
+    check_admission,
+    local,
+    read_json,
+    require_local_backend,
+)
 from logicmus_eval.confirmation.models import ReleaseSpec
 from logicmus_eval.confirmation.prospective import validate_template
 from logicmus_eval.experiment_plan import ExperimentPlan
@@ -35,6 +40,7 @@ def contracts(
     if len({c.series_manifest for c in configs.values()}) != 1:
         raise ValueError("All logical runs must use the same confirmation manifest")
     for config in configs.values():
+        require_local_backend(config)
         if not Path(config.series_manifest).resolve().is_relative_to(root.resolve()):
             raise ValueError("Series bundle must stay within the portable release root")
         if config.diagnostic_parent_run is not None:

@@ -100,10 +100,14 @@ def resume(
     run_dir: Annotated[Path, typer.Option("--run-dir")],
     config: Annotated[Path | None, typer.Option("--config")] = None,
     indeterminate_policy: Annotated[
-        str, typer.Option("--indeterminate-policy")
+        str,
+        typer.Option(
+            "--indeterminate-policy",
+            help="halt by default; explicit retry is local-only.",
+        ),
     ] = "halt",
 ) -> None:
-    """Resume saved conditions. Unresolved HTTP halts until explicit retry permission."""
+    """Resume saved conditions. Hosted indeterminate delivery stays halted; retry is local-only."""
     # pylint: disable=import-outside-toplevel
     from logicmus_eval.runner.execution import (
         resume_run,  # pylint: disable=import-outside-toplevel

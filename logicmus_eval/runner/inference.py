@@ -1,5 +1,6 @@
 """Journal-backed extraction; this is the only controlled network boundary."""
 
+import hashlib
 import json
 import os
 import time
@@ -7,19 +8,28 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 
 from logicmus_eval.enums import EvaluationErrorStage, EvaluationErrorType
 from logicmus_eval.errors import ExtractorError
 from logicmus_eval.extractor_metadata import extract_usage_metadata, response_field
 from logicmus_eval.models.evaluation import ExtractionMetadata
 from logicmus_eval.models.extraction import ExtractionResult
+from logicmus_eval.models.hosted import HOSTED_RESULT, HostedUnknown
 from logicmus_eval.response_processing import parse_response
 from logicmus_eval.runner.config import ModelProfile, RunConfig
 from logicmus_eval.runner.journal import RunJournal
+from logicmus_eval.runner.openrouter import JSON_OBJECT, strict_schema
 from logicmus_eval.runner.preflight import Job, digest
+from logicmus_eval.runner.snapshot_models import StartedEvent
 from logicmus_eval.runner.state import JobState
-from logicmus_eval.runner.transport import TransportError, request_completion
+from logicmus_eval.runner.transport import (
+    TransportError,
+    classify_http_error,
+    request_completion,
+    request_hosted,
+    validate_request,
+)
 
 Completion = Callable[..., object]
 
@@ -83,10 +93,10 @@ def snapshot_response(
     return envelope
 
 
-def observed_profile(raw: dict[str, Any]) -> dict[str, Any]:
+def observed_profile(raw: dict[str, Any], *, hosted: bool = False) -> dict[str, Any]:
     info = raw.get("model_info")
     info = info if isinstance(info, dict) else {}
-    return {
+    profile = {
         "model_id": raw.get("model"),
         "system_fingerprint": raw.get("system_fingerprint"),
         **{
@@ -95,6 +105,16 @@ def observed_profile(raw: dict[str, Any]) -> dict[str, Any]:
             if key != "served_model_id"
         },
     }
+    if hosted:
+        for field, value in profile.items():
+            valid = (
+                isinstance(value, int) and not isinstance(value, bool) and value > 0
+                if field == "context_tokens"
+                else isinstance(value, str)
+            )
+            if not valid:
+                profile[field] = None
+    return profile
 
 
 class JournalExtractor:
@@ -127,7 +147,88 @@ class JournalExtractor:
         self.journal.append(event)
         return event
 
+    def _hosted_request(self) -> dict[str, JsonValue]:
+        """Validate the typed hosted result at the existing mutable trace boundary."""
+        last = self.state.last
+        if last:
+            if last["status"] in {"started", "hosted_unknown"}:
+                raise ValueError(
+                    "Unresolved indeterminate hosted attempt; blind retry forbidden"
+                )
+            return JSON_OBJECT.validate_python(last)
+        backend = self.config.hosted
+        profile = self.job.model.hosted_profile
+        assert backend is not None and profile is not None
+        key = (
+            os.environ.get(self.config.api_key_env) if self.config.api_key_env else None
+        )
+        if self.config.api_key_env and not key:
+            raise ValueError(
+                "Configured credential environment variable is unset/empty"
+            )
+        sent = validate_request(
+            self.job.request["url"], self.job.request["body"], backend, profile, key
+        )
+        intent = StartedEvent.model_validate(
+            {
+                "kind": "started",
+                "event_version": "hosted-event-v1",
+                "job_id": self.job.job_id,
+                "attempt": 1,
+                "cycle_attempt": 1,
+                "backoff_before_seconds": 0.0,
+                "at": datetime.now(UTC).isoformat(),
+                "request": self.job.request,
+                "request_sha256": digest(self.job.request),
+                "invocation_origin": "http-adapter",
+                "sent_body": sent,
+                "sent_body_sha256": hashlib.sha256(sent.encode()).hexdigest(),
+            }
+        )
+        event = JSON_OBJECT.validate_python(
+            intent.model_dump(mode="json", by_alias=True, exclude_unset=True)
+        )
+        self.journal.append(event)
+        current: dict[str, JsonValue] = {**event, "status": "started"}
+        self.state.attempts.append(current)
+        result = request_hosted(**self.job.request, api_key=key)
+        fields = {
+            "event_version": "hosted-event-v1",
+            "hosted_result": result.model_dump(mode="json"),
+            "elapsed_seconds": result.elapsed_seconds,
+        }
+        if isinstance(result, HostedUnknown):
+            event = self._event("hosted_unknown", **fields)
+            current.update(event)
+            current["status"] = "hosted_unknown"
+            raise ValueError(  # noqa: TRY004
+                "indeterminate hosted delivery; unknown charging, blind retry forbidden"
+            )
+        if result.kind == "http_error":
+            kind = classify_http_error(result.http_status, result.envelope)
+            event = self._event(
+                "request_error",
+                error_type=kind.value,
+                error_response=result.envelope,
+                error="Hosted HTTP rejection",
+                **fields,
+            )
+            current.update(event)
+            current["status"] = "request_error"
+        else:
+            event = self._event(
+                "response",
+                response=result.envelope,
+                response_sha256=digest(result.envelope),
+                **fields,
+            )
+            current.update(event)
+            current["status"] = "response"
+        return current
+
     def _request(self) -> dict[str, Any]:
+        if self.config.hosted is not None:
+            return self._hosted_request()
         while True:
             last = self.state.last
             if last and last["status"] == "response":
@@ -217,10 +318,12 @@ class JournalExtractor:
     ) -> ExtractionResult[T]:
         request = self.job.request
         body = request["body"]
-        if (
-            body["messages"] != [{"role": "user", "content": prompt}]
-            or body["response_format"]["json_schema"]["schema"]
-            != response_model.model_json_schema()
+        if body["messages"] != [{"role": "user", "content": prompt}] or body[
+            "response_format"
+        ]["json_schema"]["schema"] != (
+            strict_schema(response_model)
+            if self.config.hosted is not None
+            else response_model.model_json_schema()
         ):
             raise ValueError("Actual strategy request differs from preflight")
         last = self._request()
@@ -236,6 +339,10 @@ class JournalExtractor:
                 latency_seconds=elapsed, llm_latency_seconds=elapsed
             )
         )
+        if self.config.hosted is not None and last.get("hosted_result") is not None:
+            metadata.hosted = HOSTED_RESULT.validate_python(
+                last["hosted_result"]
+            ).observation
         metadata.request_attempts = len(self.state.attempts)
         if any(
             attempt["status"] == "indeterminate_retry"
@@ -253,7 +360,9 @@ class JournalExtractor:
             "confirmed_settings": None,
             "model_profile": {
                 "user_supplied": self.job.model.expected_profile.model_dump(),
-                "observed": observed_profile(raw or {}),
+                "observed": observed_profile(
+                    raw or {}, hosted=self.config.hosted is not None
+                ),
                 "unverified_profile_fields": list(
                     type(self.job.model.expected_profile).model_fields
                 ),
@@ -268,7 +377,7 @@ class JournalExtractor:
                 metadata=metadata,
             )
         assert raw is not None
-        actual = observed_profile(raw)
+        actual = observed_profile(raw, hosted=self.config.hosted is not None)
         expected_profile = self.job.model.expected_profile.model_dump()
         mismatch = any(
             value is not None and actual.get(key) is not None and actual[key] != value
@@ -285,13 +394,38 @@ class JournalExtractor:
         }
         for event in self.journal.events:
             if event["kind"] == "response" and event["job_id"] in selected_ids:
-                previous = observed_profile(event["response"])
+                previous = observed_profile(
+                    event["response"], hosted=self.config.hosted is not None
+                )
                 mismatch = mismatch or any(
                     value is not None
                     and actual.get(key) is not None
                     and actual[key] != value
                     for key, value in previous.items()
                 )
+        profile = self.job.model.hosted_profile
+        if profile is not None:
+            observed_id = raw.get("model")
+            mismatch = mismatch or (
+                observed_id is not None
+                and (
+                    not isinstance(observed_id, str)
+                    or observed_id
+                    not in {self.job.model.model_id, profile.canonical_slug}
+                )
+            )
+            expected_provider = profile.capabilities.response_provider
+            mismatch = mismatch or (
+                expected_provider is not None
+                and raw.get("provider") is not None
+                and raw["provider"] != expected_provider
+            )
+            # A display name alone is not an observation of endpoint identity.
+            # If endpoint slug is explicitly observed, it must match exactly.
+            mismatch = mismatch or (
+                raw.get("provider_endpoint") is not None
+                and raw["provider_endpoint"] != profile.endpoint_slug
+            )
         expected = self.job.model.expected_profile.served_model_id
         if mismatch or (expected is not None and raw.get("model") != expected):
             raise ExtractorError(
@@ -300,4 +434,12 @@ class JournalExtractor:
                 error_type=EvaluationErrorType.MODEL_PROFILE_MISMATCH,
                 stage=EvaluationErrorStage.RESPONSE,
             )
-        return parse_response(raw, response_model, metadata)
+        return parse_response(
+            raw,
+            response_model,
+            metadata,
+            closed_schema=self.config.hosted is not None,
+            content_limits=self.config.hosted.limits
+            if self.config.hosted is not None
+            else None,
+        )

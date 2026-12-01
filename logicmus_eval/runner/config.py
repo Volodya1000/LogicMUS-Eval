@@ -6,6 +6,9 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from logicmus_eval.models.hosted import HostedBackend, HostedGeneration, HostedProfile
+from logicmus_eval.runner.openrouter import fixture_url, validate_profile
+
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
@@ -35,7 +38,20 @@ class ModelProfile(StrictModel):
 class ModelConfig(StrictModel):
     model_id: str = Field(min_length=1)
     expected_profile: ModelProfile
-    generation: GenerationConfig
+    generation: GenerationConfig | HostedGeneration
+    hosted_profile: HostedProfile | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def select_generation(cls, value: object) -> object:
+        if isinstance(value, dict) and value.get("hosted_profile") is not None:
+            value = {
+                **value,
+                "generation": HostedGeneration.model_validate(value.get("generation")),
+            }
+        return value
 
     @model_validator(mode="after")
     def check_context(self) -> Self:
@@ -68,7 +84,10 @@ class InfrastructureSmokeConfig(StrictModel):
 
 
 class RunConfig(StrictModel):
-    config_version: Literal["controlled-run-v1"]
+    config_version: Literal["controlled-run-v1", "controlled-hosted-v1"]
+    hosted: HostedBackend | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     series_manifest: str
     endpoint: str
     api_key_env: str | None = Field(default=None, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -89,6 +108,26 @@ class RunConfig(StrictModel):
             raise ValueError(
                 "Infrastructure smoke requires both direct and z3 strategies"
             )
+        if self.config_version == "controlled-hosted-v1":
+            if self.hosted is None or self.infrastructure_smoke is not None:
+                raise ValueError(
+                    "Hosted requires explicit backend; local admission is unavailable"
+                )
+            fixture_url(self.endpoint)
+            if self.retry.max_attempts != 1 or self.retry.transient_errors:
+                raise ValueError("Hosted automatic retry is forbidden")
+            for model in self.models:
+                if model.hosted_profile is None or not isinstance(
+                    model.generation, HostedGeneration
+                ):
+                    raise ValueError("Hosted requires typed profile/generation")
+                validate_profile(model.model_id, model.hosted_profile, model.generation)
+        elif self.hosted is not None or any(
+            model.hosted_profile is not None
+            or isinstance(model.generation, HostedGeneration)
+            for model in self.models
+        ):
+            raise ValueError("Local configuration cannot contain hosted conditions")
         ids = [model.model_id for model in self.models]
         if len(set(ids)) != len(ids) or len(set(self.strategies)) != len(
             self.strategies

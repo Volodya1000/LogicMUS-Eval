@@ -7,7 +7,12 @@ from logicmus_eval.confirmation.evidence_artifacts import (
     _artifacts,
     _resume_evidence,
 )
-from logicmus_eval.confirmation.io import local, read_json
+from logicmus_eval.confirmation.io import (
+    local,
+    read_json,
+    require_local_backend,
+    require_local_identity,
+)
 from logicmus_eval.confirmation.models import (
     TRANSPORT_CONTEXT_FAILURES,
     InfrastructureInputAccounting,
@@ -33,6 +38,8 @@ def _measurement_max(records: list[InputTokenMeasurement], expected: set[str]) -
 def _input_accounting(
     root: Path, evidence: SmokeEvidence, target: Preflight, smoke: Preflight
 ) -> None:
+    require_local_backend(target.config)
+    require_local_backend(smoke.config)
     accounting = InfrastructureInputAccounting.model_validate(
         read_json(local(root, evidence.longest_input_accounting))
     )
@@ -88,6 +95,7 @@ def _selected_identity(
     snapshot: VerifiedRun, ready: Preflight, evidence: SmokeEvidence
 ) -> None:
     saved = snapshot.manifest.payload.identity
+    require_local_identity(saved)
     selection = saved.smoke_selection
     if (
         evidence.evidence_version != "infrastructure-smoke-v1"
@@ -113,6 +121,7 @@ def _selected_identity(
 def _infrastructure_artifacts(
     root: Path, config: RunConfig, evidence: SmokeEvidence
 ) -> None:
+    require_local_backend(config)
     selection = config.infrastructure_smoke
     if selection is None:
         raise ValueError("Infrastructure smoke selection is required")
@@ -138,10 +147,23 @@ def _infrastructure_artifacts(
 
 
 def _real_http(snapshot: VerifiedRun) -> None:
+    require_local_identity(snapshot.manifest.payload.identity)
     for state in snapshot.states.values():
         if not state.attempts or state.outcome is None:
             raise ValueError("Smoke has pending or indeterminate work")
+        if state.outcome.metadata.hosted is not None:
+            raise ValueError(
+                "Hosted synthetic observation is not legacy real HTTP evidence"
+            )
         for attempt in state.attempts:
+            if (
+                attempt.intent.request.hosted is not None
+                or attempt.intent.request.hosted_profile is not None
+                or attempt.intent.event_version is not None
+            ):
+                raise ValueError(
+                    "Hosted synthetic attempt is not legacy real HTTP evidence"
+                )
             result = attempt.result
             if (
                 result is None
@@ -167,6 +189,7 @@ def check_development_smoke(
     root: Path, config: RunConfig, evidence: SmokeEvidence
 ) -> None:
     """Verify real infrastructure evidence without admitting a confirmation release."""
+    require_local_backend(config)
     _artifacts(root, evidence.artifacts)
     smoke_root = local(root, evidence.run_dir)
     snapshot = read_snapshot(smoke_root, [smoke_root / "report.json"])
@@ -199,10 +222,12 @@ def _check_infrastructure_release_smoke(
     rule = SelectionRule.model_validate_json(
         local(root, spec.smoke_selection_rule).read_text(encoding="utf-8")
     )
+    require_local_backend(config)
     _artifacts(root, evidence.artifacts)
     smoke_root = local(root, evidence.run_dir)
     snapshot = read_snapshot(smoke_root, [smoke_root / "report.json"])
     saved = snapshot.manifest.payload.identity
+    require_local_identity(saved)
     actual = saved.config.model_dump(mode="json")
     expected = config.model_dump(mode="json")
     for payload in (actual, expected):

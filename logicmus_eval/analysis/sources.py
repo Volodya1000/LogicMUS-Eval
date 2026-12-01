@@ -118,6 +118,7 @@ def conditions(
         identity.z3_execution_protocol_version if strategy == "z3" else None,
         config.z3_timeout_seconds if strategy == "z3" else None,
         identity.generation_protocol or "controlled-v1",
+        config.hosted,
     )
 
 

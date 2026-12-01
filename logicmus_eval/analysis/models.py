@@ -12,6 +12,7 @@ from logicmus_eval.models.evaluation import (
     Purpose,
     SeriesKind,
 )
+from logicmus_eval.models.hosted import HostedBackend
 from logicmus_eval.runner.config import ModelConfig, RetryConfig, StrictModel
 from logicmus_eval.runner.snapshot_models import (
     RunnerProvenance,
@@ -93,6 +94,7 @@ class CompatibilityConditions:  # pylint: disable=too-many-instance-attributes
     z3_execution_protocol_version: str | None
     z3_timeout_seconds: float | None
     generation_protocol: str
+    hosted: HostedBackend | None = None
 
 
 class CompatibilityDiagnostic(StrictModel):

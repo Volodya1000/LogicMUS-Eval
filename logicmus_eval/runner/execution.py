@@ -64,12 +64,17 @@ def _snapshot(  # pylint: disable=too-many-locals
             for state in states.values()
         ),
         "indeterminate_attempts": sum(
-            attempt["status"] in {"started", "indeterminate_retry"}
+            attempt["status"] in {"started", "indeterminate_retry", "hosted_unknown"}
             for attempt in attempts
         ),
         "attempts_with_unknown_cost": sum(
-            attempt["status"] != "response"
-            or extract_usage_metadata(attempt.get("response"), 0).total_tokens is None
+            (
+                attempt.get("hosted_result", {}).get("charging", "unknown") == "unknown"
+                if ready.config.hosted is not None
+                else attempt["status"] != "response"
+                or extract_usage_metadata(attempt.get("response"), 0).total_tokens
+                is None
+            )
             for attempt in attempts
         ),
         "http_attempts": len(attempts),
@@ -107,7 +112,7 @@ def _snapshot(  # pylint: disable=too-many-locals
     return report
 
 
-def _execute(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
+def _execute(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals,too-many-branches
     root: Path,
     manifest: dict[str, Any],
     ready: Preflight,
@@ -122,6 +127,17 @@ def _execute(  # pylint: disable=too-many-arguments,too-many-positional-argument
         JournalExtractor,  # pylint: disable=import-outside-toplevel
     )
 
+    if ready.config.hosted is not None:
+        if "z3" in ready.config.strategies:
+            raise ValueError("hosted Z3 execution blocked until Stage S")
+        if completion is not None:
+            raise ValueError(
+                "Hosted execution requires the bounded offline HTTP adapter"
+            )
+        if policy == "retry":
+            raise ValueError(
+                "Blind retry of indeterminate hosted delivery is forbidden"
+            )
     states = replay(journal.events, ready.jobs)
     if any(
         state.outcome is not None
@@ -135,6 +151,11 @@ def _execute(  # pylint: disable=too-many-arguments,too-many-positional-argument
         raise ValueError("indeterminate_policy must be halt or retry")
     if policy == "halt" and any(state.indeterminate for state in states.values()):
         _snapshot(root, manifest, ready, journal)
+        if ready.config.hosted is not None:
+            raise ValueError(
+                "Hosted indeterminate delivery stays halted; retry is forbidden. "
+                "Inspect history offline."
+            )
         raise ValueError(
             "Run contains indeterminate HTTP attempts; inspect history and explicitly choose retry"
         )

@@ -4,6 +4,7 @@ from collections import Counter
 from typing import Any
 
 from logicmus_eval.analysis.statistics import wilson
+from logicmus_eval.confirmation.io import require_local_backend
 from logicmus_eval.experiment_plan import ExperimentPlan, family_identity
 from logicmus_eval.runner.config import RunConfig
 
@@ -21,6 +22,8 @@ def families(plan: ExperimentPlan) -> set[str]:
 
 def inventory(plan: ExperimentPlan, configs: dict[str, RunConfig]) -> dict[str, Any]:
     """Count cell jobs only: combined JSONL is a checked copy, never extra work."""
+    for config in configs.values():
+        require_local_backend(config)
     per_cell = len(plan.seeds) * plan.pairs_per_seed
     cases = len(plan.cells()) * per_cell * 2
     requests = sum(cases * len(c.models) * len(c.strategies) for c in configs.values())

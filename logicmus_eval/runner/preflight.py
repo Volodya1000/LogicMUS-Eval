@@ -1,6 +1,7 @@
 """Offline inventory and identity. No client import, endpoint access or generation."""
 
 import hashlib
+import os
 import platform
 from dataclasses import dataclass
 from importlib.metadata import version
@@ -22,6 +23,7 @@ from logicmus_eval.models.evaluation import (
 from logicmus_eval.models.llm import DirectReasoningResponse, LLMToZ3Response
 from logicmus_eval.models.test_case import LogicTestCase
 from logicmus_eval.runner.config import ModelConfig, RunConfig
+from logicmus_eval.runner.openrouter import JSON_OBJECT, contains_credential
 from logicmus_eval.runner.requests import build_request
 
 # Preserve the historical module exports while serialization lives independently.
@@ -66,6 +68,12 @@ class Preflight:
 
 def preflight(config: RunConfig) -> Preflight:  # pylint: disable=too-many-locals
     config = RunConfig.model_validate(config.model_dump())
+    if config.hosted is not None and config.api_key_env:
+        credential = os.environ.get(config.api_key_env)
+        if credential and contains_credential(
+            JSON_OBJECT.validate_python(config.model_dump(mode="json")), credential
+        ):
+            raise ValueError("Credential occurs in persistable hosted configuration")
     path = Path(config.series_manifest).resolve()
     if path.name != "series.manifest.json":
         raise ValueError("Expected series.manifest.json")
@@ -96,6 +104,9 @@ def preflight(config: RunConfig) -> Preflight:  # pylint: disable=too-many-local
             **{name: version(name) for name in ("pydantic", "z3-solver")},
         },
     }
+    if config.hosted is not None:
+        identity["runner_protocol"] = "hosted-offline-fixture-v1"
+        identity["transport_protocol"] = "openrouter-urllib-process-v1"
     identity["generation_protocol"] = plan.protocol_version
     if selection is not None:
         identity["runner_protocol"] = "infrastructure-smoke-v1"
