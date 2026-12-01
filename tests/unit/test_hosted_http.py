@@ -619,3 +619,55 @@ def test_nonzero_worker_exit_cannot_confirm_a_complete_checkpoint(monkeypatch):
     assert result.incomplete is True
     assert result.response_sha256 is None
     assert result.charging == "unknown"
+
+
+@pytest.mark.parametrize("token", [b"0xa", b"+a", b"1_0", b" a"])
+def test_http_chunk_metadata_requires_hex_digits(token):
+    with pytest.raises(ValueError, match="chunk"):
+        hosted_http_worker.chunk_length(token)
+
+
+@pytest.mark.parametrize("token", ["+200", "0200", "600"])
+def test_http_status_metadata_requires_three_supported_ascii_digits(token):
+    with pytest.raises(ValueError, match="status"):
+        hosted_http_worker.response_status("HTTP/1.1", token)
+
+
+def test_http_version_metadata_requires_a_supported_version():
+    with pytest.raises(ValueError, match="status"):
+        hosted_http_worker.response_status("HTTP/1.2", "200")
+
+
+def test_ordinary_http_numeric_metadata_and_extensions_remain_supported():
+    assert hosted_http_worker.response_status("HTTP/1.0", "200") == 200
+    assert hosted_http_worker.response_status("HTTP/1.1", "599") == 599
+    assert hosted_http_worker.chunk_length(b"a;fixture=yes") == 10
+    assert hosted_http_worker.chunk_length(b"0;fixture=yes") == 0
+    assert hosted_http_worker.chunk_length(b"F") == 15
+
+
+@pytest.mark.parametrize(
+    "line", [b"Fixture-Label\r\n", b" X-Fixture: value\r\n", b"X Fixture: value\r\n"]
+)
+def test_http_field_metadata_cannot_use_recovery_parsing(line):
+    with pytest.raises(ValueError, match="field"):
+        hosted_http_worker.validate_header_field(line)
+
+
+def test_ordinary_http_field_metadata_is_supported():
+    hosted_http_worker.validate_header_field(b"Content-Length: 2\r\n")
+    hosted_http_worker.validate_header_field(b"X-Fixture: value\tvalue\r\n")
+
+
+@pytest.mark.parametrize(
+    "charging,cost", [("reported", None), ("unknown", "0"), ("reported", "0")]
+)
+def test_unknown_attempt_typed_record_cannot_claim_reported_cost(charging, cost):
+    with fake_http(raw=b"x" * 65) as (url, _received):
+        result = request_hosted(**request_for(url, success_bytes=64), api_key=None)
+    assert result.kind == "transport_unknown"
+    record = result.model_dump(mode="json")
+    record["charging"] = charging
+    record["observation"]["usage"]["cost"] = cost
+    with pytest.raises(ValueError):
+        HOSTED_RESULT.validate_python(record)

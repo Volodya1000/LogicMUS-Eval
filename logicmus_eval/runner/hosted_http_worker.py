@@ -149,6 +149,30 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def validate_header_field(line: bytes) -> None:
+    if (
+        re.fullmatch(rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+:[\t\x20-\x7e\x80-\xff]*\r\n", line)
+        is None
+    ):
+        raise ValueError("Invalid or unsupported HTTP field line")
+
+
+def response_status(version: str, token: str) -> int:
+    if (
+        version not in {"HTTP/1.0", "HTTP/1.1"}
+        or re.fullmatch(r"[1-5][0-9]{2}", token) is None
+    ):
+        raise ValueError("Invalid or unsupported HTTP status/version")
+    return int(token)
+
+
+def chunk_length(metadata: bytes) -> int:
+    token = metadata.split(b";", 1)[0]
+    if re.fullmatch(rb"[0-9A-Fa-f]+", token) is None:
+        raise ValueError("Invalid chunk size token")
+    return int(token, 16)
+
+
 def response_length(headers: http.client.HTTPMessage) -> int | None:
     lengths = headers.get_all("Content-Length")
     if not lengths:
@@ -225,32 +249,27 @@ def main() -> None:  # pylint: disable=too-many-locals,too-many-statements,too-m
         return line
 
     def bounded_headers(stream: BinaryIO) -> list[bytes]:
-        lines = []
+        lines: list[bytes] = []
         while True:
             line = header_line(stream)
-            lines.append(line)
             if line == b"\r\n":
-                return lines
+                return [*lines, line]
+            validate_header_field(line)
+            lines.append(line)
 
     def status_line(response: http.client.HTTPResponse) -> tuple[str, int, str]:
         assert response.fp is not None
         line = header_line(response.fp).decode("iso-8859-1")
         try:
             version, status, reason = (line.rstrip("\r\n") + " ").split(" ", 2)
-            code = int(status)
-            if not version.startswith("HTTP/") or not 100 <= code <= 999:
-                raise ValueError("Invalid status")
+            code = response_status(version, status)
         except ValueError as error:
             raise http.client.BadStatusLine(line) from error
         return version, code, reason.strip()
 
     def chunk_size(response: http.client.HTTPResponse) -> int:
         assert response.fp is not None
-        line = header_line(response.fp).split(b";", 1)[0]
-        size = int(line, 16)
-        if size < 0:
-            raise ValueError("Invalid chunk size")
-        return size
+        return chunk_length(header_line(response.fp)[:-2])
 
     def trailer(response: http.client.HTTPResponse) -> None:
         assert response.fp is not None

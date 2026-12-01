@@ -210,3 +210,16 @@ parsing an envelope or computing its hash/charging observation: incomplete,
 unknown charging, no complete response hash, and halted dispatch. Controlled typed
 checkpoints and a completion-status fixture cover these failure properties; thread
 completion and even readable output alone cannot prove a successful worker exit.
+
+Numeric framing tokens are checked before conversion: chunk sizes use only
+`1*HEXDIG`; status codes are three ASCII digits 100–599, with HTTP/1.0 or HTTP/1.1.
+Ordinary chunk extensions remain supported under the shared metadata cap. Pure
+metadata-token tests cover these lexical boundaries without network reproduction.
+
+Every nonempty field line also uses the supported HTTP token-name/value grammar
+before CPython's header parser sees it, including interim headers and trailers.
+Obsolete folding and recovery parsing are unsupported, so a partial recovered
+field set cannot establish missing length/coding metadata. Pure field-metadata
+checks do not send malformed traffic. At typed-record deserialization as well as
+live transport, HostedUnknown requires charging unknown and monetary cost None;
+a saved indeterminate attempt cannot become a reported charge by self-consistency.

@@ -1,8 +1,15 @@
 """Versioned hosted boundary. Unknown observations are never inferred from requests."""
 
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    TypeAdapter,
+    model_validator,
+)
 
 ALLOWED_RESPONSE_HEADERS = (
     "x-request-id",
@@ -165,10 +172,17 @@ UnknownReason = Literal[
 
 
 class HostedUnknown(AttemptBase):
+    charging: Literal["unknown"]
     kind: Literal["transport_unknown"]
     http_status: int | None = None
     delivery: Literal["indeterminate"] = "indeterminate"
     reason: UnknownReason
+
+    @model_validator(mode="after")
+    def unknown_cost(self) -> Self:
+        if self.observation.usage.cost is not None:
+            raise ValueError("Indeterminate attempt cannot report a monetary cost")
+        return self
 
 
 HostedAttemptResult = Annotated[
