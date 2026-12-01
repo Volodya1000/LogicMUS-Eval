@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+import sys
 import tempfile
 from pathlib import Path
 from types import TracebackType
@@ -60,8 +61,9 @@ class RunJournal:  # pylint: disable=too-many-instance-attributes
                 "rb" if self.read_only else "a+b"
             )
             self.lock.seek(0)
-            if os.name == "nt":
-                import msvcrt  # pylint: disable=import-outside-toplevel
+            if sys.platform == "win32":
+                # Pylint resolves imports on the host; msvcrt is Windows-only.
+                import msvcrt  # pylint: disable=import-outside-toplevel,import-error
 
                 if (
                     not self.read_only
@@ -74,9 +76,9 @@ class RunJournal:  # pylint: disable=too-many-instance-attributes
             else:
                 import fcntl  # pylint: disable=import-outside-toplevel,import-error
 
-                fcntl.flock(  # type: ignore[attr-defined]
+                fcntl.flock(
                     self.lock.fileno(),
-                    fcntl.LOCK_EX | fcntl.LOCK_NB,  # type: ignore[attr-defined]
+                    fcntl.LOCK_EX | fcntl.LOCK_NB,
                 )
         except OSError as error:
             self._close()
